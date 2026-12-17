@@ -1,0 +1,928 @@
+package com.example.ui.screens
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.location.LocationManager
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Forward
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Reply
+import androidx.compose.material.icons.filled.ScreenShare
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Workspaces
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.example.core.UiState
+import com.example.model.ChatMessage
+import com.example.model.ChatThread
+import com.example.model.ContactEntry
+import com.example.screenshare.AudioCallHardwareManager
+import com.example.ui.components.PresenceAvatar
+import com.example.ui.components.SafetyFingerprintDialog
+import com.example.ui.theme.AquaTeal
+import com.example.ui.theme.CoralRose
+import com.example.ui.theme.ElectricIndigo
+import com.example.viewmodel.DecryptedChatMessage
+import java.text.SimpleDateFormat
+import java.util.Locale
+
+@Composable
+fun ChatDetailScreen(
+    chat: ChatThread,
+    allChats: List<ChatThread>,
+    contacts: List<ContactEntry>,
+    messagesState: UiState<List<DecryptedChatMessage>>,
+    replyTarget: DecryptedChatMessage?,
+    editingTarget: DecryptedChatMessage?,
+    searchQuery: String,
+    currentUserId: String,
+    currentUserName: String,
+    hardwareManager: AudioCallHardwareManager,
+    onBack: () -> Unit,
+    onSearchChange: (String) -> Unit,
+    onSendMessage: (String, String, String, String) -> Unit,
+    onSetReply: (DecryptedChatMessage?) -> Unit,
+    onSetEdit: (DecryptedChatMessage?) -> Unit,
+    onDeleteMessage: (String) -> Unit,
+    onReactMessage: (ChatMessage, String) -> Unit,
+    onForwardMessage: (ChatThread, DecryptedChatMessage) -> Unit,
+    onUpdatePrivacy: (Long, Boolean) -> Unit,
+    onTypingChange: (Boolean) -> Unit,
+    onStartVoiceCall: () -> Unit,
+    onStartVideoCall: () -> Unit,
+    onStartScreenShare: () -> Unit,
+    onStartDualScreen: () -> Unit,
+    onLaunchWatchRoom: () -> Unit,
+    onLaunchWorkspace: () -> Unit,
+    onLaunchSharedAi: (String) -> Unit
+) {
+    BackHandler(onBack = onBack)
+
+    val context = LocalContext.current
+    var draftText by remember { mutableStateOf("") }
+    var showSearchBar by remember { mutableStateOf(false) }
+    var showAttachBar by remember { mutableStateOf(false) }
+    var showSafetyDialog by remember { mutableStateOf(false) }
+    var showDisappearingDialog by remember { mutableStateOf(false) }
+    var showContactShareDialog by remember { mutableStateOf(false) }
+    var forwardCandidate by remember { mutableStateOf<DecryptedChatMessage?>(null) }
+    var isRecordingVoice by remember { mutableStateOf(false) }
+    var playingMsgId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(editingTarget) {
+        if (editingTarget != null) {
+            draftText = editingTarget.displayBody
+        }
+    }
+
+    LaunchedEffect(draftText) {
+        onTypingChange(draftText.isNotBlank())
+    }
+
+    val photoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            val name = resolveDisplayName(context, uri) ?: "Photo"
+            onSendMessage("IMAGE", "Shared photo: $name", name, uri.toString())
+            showAttachBar = false
+        }
+    }
+
+    val docPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val name = resolveDisplayName(context, uri) ?: "Document"
+            onSendMessage("FILE", "Shared file: $name", name, uri.toString())
+            showAttachBar = false
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            isRecordingVoice = hardwareManager.startVoiceNoteRecording()
+        }
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            val locText = readCoarseLocationSummary(context)
+            onSendMessage("LOCATION", locText, "Current Area", locText)
+            showAttachBar = false
+        }
+    }
+
+    if (showSafetyDialog) {
+        SafetyFingerprintDialog(
+            chatTitle = chat.title,
+            fingerprint = chat.e2eeFingerprint,
+            e2eeEnabled = chat.e2eeEnabled,
+            onToggleE2ee = {
+                onUpdatePrivacy(chat.disappearingHours, !chat.e2eeEnabled)
+                showSafetyDialog = false
+            },
+            onDismiss = { showSafetyDialog = false }
+        )
+    }
+
+    if (showDisappearingDialog) {
+        AlertDialog(
+            onDismissRequest = { showDisappearingDialog = false },
+            title = { Text("Disappearing Messages") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(0L to "Off", 24L to "24 Hours", 168L to "7 Days").forEach { (hours, label) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onUpdatePrivacy(hours, chat.e2eeEnabled)
+                                    showDisappearingDialog = false
+                                }
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(label)
+                            if (chat.disappearingHours == hours) {
+                                Text("Active", color = AquaTeal)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDisappearingDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showContactShareDialog) {
+        AlertDialog(
+            onDismissRequest = { showContactShareDialog = false },
+            title = { Text("Share Contact") },
+            text = {
+                LazyColumn(modifier = Modifier.height(220.dp)) {
+                    if (contacts.isEmpty()) {
+                        item { Text("No saved contacts yet.") }
+                    } else {
+                        items(contacts, key = { it.contactUid }) { contact ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onSendMessage(
+                                            "CONTACT",
+                                            "${contact.displayName} (@${contact.username})",
+                                            contact.displayName,
+                                            contact.phoneLabel
+                                        )
+                                        showContactShareDialog = false
+                                        showAttachBar = false
+                                    }
+                                    .padding(vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                PresenceAvatar(contact.displayName, contact.avatarColorHex, false, 36.dp)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column {
+                                    Text(contact.displayName, style = MaterialTheme.typography.titleSmall)
+                                    Text("@${contact.username}", style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showContactShareDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (forwardCandidate != null) {
+        val candidate = forwardCandidate!!
+        AlertDialog(
+            onDismissRequest = { forwardCandidate = null },
+            title = { Text("Forward Message To") },
+            text = {
+                LazyColumn(modifier = Modifier.height(220.dp)) {
+                    items(allChats.filter { it.id != chat.id }, key = { it.id }) { target ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onForwardMessage(target, candidate)
+                                    forwardCandidate = null
+                                }
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PresenceAvatar(target.title, "#6366F1", true, 36.dp)
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(target.title, style = MaterialTheme.typography.titleSmall)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { forwardCandidate = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
+    ) {
+        // Top Header
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp
+        ) {
+            Column {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onBack, modifier = Modifier.testTag("chat_back_button")) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to chats")
+                    }
+                    PresenceAvatar(
+                        name = chat.title,
+                        colorHex = if (chat.chatType == "GROUP") "#14B8A6" else "#6366F1",
+                        online = true,
+                        size = 40.dp
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { showSafetyDialog = true }
+                    ) {
+                        Text(
+                            text = chat.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = AquaTeal,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            val typing = chat.typingUids.any { it != currentUserId }
+                            Text(
+                                text = when {
+                                    typing -> "Typing..."
+                                    chat.disappearingHours > 0 -> "E2EE • Auto-expire ${chat.disappearingHours}h"
+                                    else -> "E2EE Verified"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (typing) AquaTeal else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    IconButton(onClick = onStartVoiceCall, modifier = Modifier.testTag("chat_voice_call_button")) {
+                        Icon(Icons.Default.Call, contentDescription = "Voice call", tint = AquaTeal)
+                    }
+                    IconButton(onClick = onStartVideoCall, modifier = Modifier.testTag("chat_video_call_button")) {
+                        Icon(Icons.Default.Videocam, contentDescription = "Video call", tint = ElectricIndigo)
+                    }
+                    IconButton(onClick = { showSearchBar = !showSearchBar }) {
+                        Icon(Icons.Default.Search, contentDescription = "Search messages")
+                    }
+                }
+
+                // Experience Together Quick Action Dock
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item {
+                        QuickActionPill(Icons.Default.ScreenShare, "Share Screen", AquaTeal, onStartScreenShare, "chat_screen_share_button")
+                    }
+                    item {
+                        QuickActionPill(Icons.Default.Devices, "Dual Screen", ElectricIndigo, onStartDualScreen, "chat_dual_screen_button")
+                    }
+                    item {
+                        QuickActionPill(Icons.Default.Movie, "Watch Together", Color(0xFFF59E0B), onLaunchWatchRoom, "chat_watch_button")
+                    }
+                    item {
+                        QuickActionPill(Icons.Default.AutoAwesome, "Shared AI", Color(0xFFA855F7), {
+                            val excerpt = (messagesState as? UiState.Success)?.data
+                                ?.takeLast(6)
+                                ?.joinToString("\n") { "${it.raw.senderName}: ${it.displayBody}" }
+                                .orEmpty()
+                            onLaunchSharedAi(excerpt)
+                        }, "chat_shared_ai_button")
+                    }
+                    item {
+                        QuickActionPill(Icons.Default.Workspaces, "Workspace", Color(0xFF10B981), onLaunchWorkspace, "chat_workspace_button")
+                    }
+                    item {
+                        QuickActionPill(Icons.Default.Timer, "Timer", MaterialTheme.colorScheme.onSurfaceVariant, { showDisappearingDialog = true }, "chat_timer_button")
+                    }
+                }
+
+                AnimatedVisibility(visible = showSearchBar) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = onSearchChange,
+                        placeholder = { Text("Search in conversation...") },
+                        singleLine = true,
+                        trailingIcon = {
+                            IconButton(onClick = {
+                                onSearchChange("")
+                                showSearchBar = false
+                            }) {
+                                Icon(Icons.Default.Close, contentDescription = "Close search")
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+
+        // Messages List
+        Box(modifier = Modifier.weight(1f)) {
+            when (messagesState) {
+                UiState.Loading -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator()
+                    }
+                }
+                is UiState.Error -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(messagesState.message, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                is UiState.Success -> {
+                    val itemsToShow = remember(messagesState.data, searchQuery) {
+                        if (searchQuery.isBlank()) messagesState.data
+                        else messagesState.data.filter {
+                            it.displayBody.contains(searchQuery, ignoreCase = true) ||
+                                it.raw.mediaName.contains(searchQuery, ignoreCase = true)
+                        }
+                    }
+
+                    if (itemsToShow.isEmpty()) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "Send a message or launch a live experience above.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            contentPadding = PaddingValues(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            items(itemsToShow, key = { it.raw.id }) { msg ->
+                                MessageBubbleItem(
+                                    message = msg,
+                                    isMine = msg.raw.senderId == currentUserId,
+                                    isPlayingVoice = playingMsgId == msg.raw.id,
+                                    onPlayVoice = { path ->
+                                        if (playingMsgId == msg.raw.id) {
+                                            hardwareManager.stopVoiceNotePlayback()
+                                            playingMsgId = null
+                                        } else {
+                                            playingMsgId = msg.raw.id
+                                            hardwareManager.playAudioFile(path) {
+                                                playingMsgId = null
+                                            }
+                                        }
+                                    },
+                                    onReply = { onSetReply(msg) },
+                                    onEdit = { onSetEdit(msg) },
+                                    onDelete = { onDeleteMessage(msg.raw.id) },
+                                    onReact = { emoji -> onReactMessage(msg.raw, emoji) },
+                                    onForward = { forwardCandidate = msg }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Reply / Edit Banner
+        AnimatedVisibility(visible = replyTarget != null || editingTarget != null) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = if (editingTarget != null) Icons.Default.Edit else Icons.Default.Reply,
+                        contentDescription = null,
+                        tint = AquaTeal,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (editingTarget != null) {
+                            "Editing: ${editingTarget.displayBody}"
+                        } else {
+                            "Replying to ${replyTarget?.raw?.senderName}: ${replyTarget?.displayBody}"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = {
+                        onSetReply(null)
+                        onSetEdit(null)
+                        draftText = ""
+                    }) {
+                        Icon(Icons.Default.Close, contentDescription = "Cancel reply or edit")
+                    }
+                }
+            }
+        }
+
+        // Attachment Tray
+        AnimatedVisibility(visible = showAttachBar) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    AttachOption(Icons.Default.Image, "Photo") {
+                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    }
+                    AttachOption(Icons.Default.AttachFile, "Document") {
+                        docPicker.launch(arrayOf("*/*"))
+                    }
+                    AttachOption(Icons.Default.LocationOn, "Location") {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.ACCESS_COARSE_LOCATION
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (granted) {
+                            val loc = readCoarseLocationSummary(context)
+                            onSendMessage("LOCATION", loc, "Current Area", loc)
+                            showAttachBar = false
+                        } else {
+                            locationPermissionLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                        }
+                    }
+                    AttachOption(Icons.Default.Person, "Contact") {
+                        showContactShareDialog = true
+                    }
+                }
+            }
+        }
+
+        // Composer
+        Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 4.dp) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = { showAttachBar = !showAttachBar },
+                    modifier = Modifier.testTag("chat_attach_button")
+                ) {
+                    Icon(Icons.Default.AttachFile, contentDescription = "Attachments")
+                }
+
+                OutlinedTextField(
+                    value = draftText,
+                    onValueChange = { draftText = it },
+                    placeholder = { Text(if (isRecordingVoice) "Recording voice note..." else "Message securely...") },
+                    maxLines = 4,
+                    shape = RoundedCornerShape(22.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("chat_message_input")
+                )
+
+                Spacer(modifier = Modifier.width(4.dp))
+
+                if (draftText.isNotBlank()) {
+                    IconButton(
+                        onClick = {
+                            onSendMessage("TEXT", draftText, "", "")
+                            draftText = ""
+                        },
+                        modifier = Modifier.testTag("chat_send_button")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(ElectricIndigo),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send message",
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                } else {
+                    IconButton(
+                        onClick = {
+                            if (isRecordingVoice) {
+                                val (file, secs) = hardwareManager.stopVoiceNoteRecording()
+                                isRecordingVoice = false
+                                if (file != null) {
+                                    onSendMessage(
+                                        "VOICE",
+                                        "Voice note (${secs}s)",
+                                        file.name,
+                                        "${file.absolutePath}|${secs}s"
+                                    )
+                                }
+                            } else {
+                                val micGranted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (micGranted) {
+                                    isRecordingVoice = hardwareManager.startVoiceNoteRecording()
+                                } else {
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            }
+                        },
+                        modifier = Modifier.testTag("chat_voice_record_button")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(if (isRecordingVoice) CoralRose else AquaTeal),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isRecordingVoice) Icons.Default.Stop else Icons.Default.Mic,
+                                contentDescription = if (isRecordingVoice) "Stop recording" else "Record voice message",
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickActionPill(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit,
+    tag: String
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = tint.copy(alpha = 0.14f),
+        modifier = Modifier.testTag(tag)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(label, style = MaterialTheme.typography.labelLarge, color = tint)
+        }
+    }
+}
+
+@Composable
+private fun AttachOption(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .clickable(onClick = onClick)
+            .padding(8.dp)
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = ElectricIndigo.copy(alpha = 0.18f),
+            modifier = Modifier.size(46.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(icon, contentDescription = label, tint = ElectricIndigo)
+            }
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(label, style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+@Composable
+private fun MessageBubbleItem(
+    message: DecryptedChatMessage,
+    isMine: Boolean,
+    isPlayingVoice: Boolean,
+    onPlayVoice: (String) -> Unit,
+    onReply: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+    onReact: (String) -> Unit,
+    onForward: () -> Unit
+) {
+    var showMenu by remember { mutableStateOf(false) }
+    val timeText = remember(message.raw.createdAt) {
+        message.raw.createdAt?.toDate()?.let {
+            SimpleDateFormat("HH:mm", Locale.getDefault()).format(it)
+        } ?: ""
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
+    ) {
+        Box {
+            Surface(
+                shape = RoundedCornerShape(
+                    topStart = 18.dp,
+                    topEnd = 18.dp,
+                    bottomStart = if (isMine) 18.dp else 4.dp,
+                    bottomEnd = if (isMine) 4.dp else 18.dp
+                ),
+                color = if (isMine) ElectricIndigo else MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier
+                    .widthIn(max = 310.dp)
+                    .clickable { showMenu = true }
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    if (!isMine) {
+                        Text(
+                            text = message.raw.senderName,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AquaTeal,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    if (message.raw.replyPreview.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color.Black.copy(alpha = 0.18f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp)
+                        ) {
+                            Text(
+                                text = message.raw.replyPreview,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White.copy(alpha = 0.8f),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(6.dp)
+                            )
+                        }
+                    }
+
+                    if (message.raw.messageType == "VOICE" && !message.raw.deleted) {
+                        val parts = message.raw.mediaMeta.split("|")
+                        val filePath = parts.getOrNull(0).orEmpty()
+                        val duration = parts.getOrNull(1) ?: "Voice"
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clickable { if (filePath.isNotBlank()) onPlayVoice(filePath) }
+                                .padding(vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isPlayingVoice) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                contentDescription = "Play voice note",
+                                tint = if (isMine) Color.White else AquaTeal
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Voice message • $duration",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (isMine) Color.White else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = message.displayBody,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (message.raw.deleted) {
+                                Color.White.copy(alpha = 0.65f)
+                            } else if (isMine) {
+                                Color.White
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (message.raw.reactionSummary.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color.Black.copy(alpha = 0.22f)
+                            ) {
+                                Text(
+                                    text = message.raw.reactionSummary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        if (message.raw.edited) {
+                            Text(
+                                text = "edited",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isMine) Color.White.copy(alpha = 0.7f) else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            text = "$timeText • ${message.raw.deliveryStatus.lowercase()}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isMine) Color.White.copy(alpha = 0.75f) else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                Row(modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+                    listOf("❤️", "👍", "😂", "🔥", "🎉").forEach { emoji ->
+                        TextButton(onClick = {
+                            onReact(emoji)
+                            showMenu = false
+                        }) {
+                            Text(emoji)
+                        }
+                    }
+                }
+                DropdownMenuItem(
+                    text = { Text("Reply") },
+                    leadingIcon = { Icon(Icons.Default.Reply, contentDescription = null) },
+                    onClick = { onReply(); showMenu = false }
+                )
+                DropdownMenuItem(
+                    text = { Text("Forward") },
+                    leadingIcon = { Icon(Icons.Default.Forward, contentDescription = null) },
+                    onClick = { onForward(); showMenu = false }
+                )
+                if (isMine && !message.raw.deleted) {
+                    DropdownMenuItem(
+                        text = { Text("Edit") },
+                        leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                        onClick = { onEdit(); showMenu = false }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Delete") },
+                        leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null) },
+                        onClick = { onDelete(); showMenu = false }
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun resolveDisplayName(context: Context, uri: Uri): String? {
+    return try {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+@SuppressLint("MissingPermission")
+private fun readCoarseLocationSummary(context: Context): String {
+    return try {
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        val loc = lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+            ?: lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+        if (loc != null) {
+            "Location: ${"%.4f".format(loc.latitude)}, ${"%.4f".format(loc.longitude)}"
+        } else {
+            "Location shared (GPS signal acquiring)"
+        }
+    } catch (_: Exception) {
+        "Location shared"
+    }
+}

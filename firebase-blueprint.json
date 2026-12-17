@@ -1,0 +1,432 @@
+{
+  "entities": {
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Private user account settings, international phone registration, privacy preferences, and block list.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID" },
+        "email": { "type": "string", "description": "Verified account email" },
+        "displayName": { "type": "string", "description": "User display name" },
+        "username": { "type": "string", "description": "Unique handle without @" },
+        "countryCode": { "type": "string", "description": "International dialing prefix" },
+        "phoneNumber": { "type": "string", "description": "National phone digits" },
+        "e164Phone": { "type": "string", "description": "Normalized E.164 international phone" },
+        "phoneVerified": { "type": "boolean", "description": "Phone format/verification flag" },
+        "statusText": { "type": "string", "description": "Personal status message" },
+        "lastSeenVisibility": { "type": "string", "enum": ["EVERYONE", "CONTACTS", "NOBODY"] },
+        "whoCanMessage": { "type": "string", "enum": ["EVERYONE", "CONTACTS"] },
+        "readReceiptsEnabled": { "type": "boolean" },
+        "darkThemeEnabled": { "type": "boolean" },
+        "discoverableByPhone": { "type": "boolean" },
+        "avatarColorHex": { "type": "string" },
+        "photoUri": { "type": "string" },
+        "blockedUids": { "type": "array" },
+        "statusPrivacyMode": { "type": "string", "enum": ["EVERYONE", "CONTACTS", "CONTACTS_EXCEPT", "ONLY_SHARE_WITH"] },
+        "statusExcludedUids": { "type": "array" },
+        "statusAllowedUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" }
+      },
+      "required": [
+        "userId", "email", "displayName", "username", "countryCode", "phoneNumber",
+        "e164Phone", "phoneVerified", "statusText", "lastSeenVisibility", "whoCanMessage",
+        "readReceiptsEnabled", "darkThemeEnabled", "discoverableByPhone", "avatarColorHex",
+        "blockedUids", "createdAt", "updatedAt"
+      ]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Non-PII searchable directory profile with cryptographic phone hash for global discovery.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "username": { "type": "string" },
+        "usernameLower": { "type": "string" },
+        "displayName": { "type": "string" },
+        "statusText": { "type": "string" },
+        "online": { "type": "boolean" },
+        "lastSeenVisibility": { "type": "string", "enum": ["EVERYONE", "CONTACTS", "NOBODY"] },
+        "avatarColorHex": { "type": "string" },
+        "phoneHash": { "type": "string" },
+        "phoneMasked": { "type": "string" },
+        "discoverableByPhone": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "username", "usernameLower", "displayName", "statusText",
+        "online", "lastSeenVisibility", "avatarColorHex", "phoneHash", "phoneMasked",
+        "discoverableByPhone", "updatedAt"
+      ]
+    },
+    "ContactEntry": {
+      "title": "ContactEntry",
+      "description": "Saved user contact in personal address book.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "contactUid": { "type": "string" },
+        "displayName": { "type": "string" },
+        "username": { "type": "string" },
+        "phoneLabel": { "type": "string" },
+        "avatarColorHex": { "type": "string" },
+        "favorite": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "contactUid", "displayName", "username", "phoneLabel",
+        "avatarColorHex", "favorite", "createdAt", "updatedAt"
+      ]
+    },
+    "ChatThread": {
+      "title": "ChatThread",
+      "description": "1-to-1 or group chat thread with E2EE metadata and active collaboration state.",
+      "type": "object",
+      "properties": {
+        "chatType": { "type": "string", "enum": ["DIRECT", "GROUP"] },
+        "title": { "type": "string" },
+        "createdBy": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "participantSummary": { "type": "string" },
+        "lastMessageText": { "type": "string" },
+        "lastMessageSenderId": { "type": "string" },
+        "e2eeEnabled": { "type": "boolean" },
+        "e2eeFingerprint": { "type": "string" },
+        "disappearingHours": { "type": "integer" },
+        "pinnedByUids": { "type": "array" },
+        "archivedByUids": { "type": "array" },
+        "typingUids": { "type": "array" },
+        "activeActivityType": { "type": "string" },
+        "activeSessionId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "chatType", "title", "createdBy", "memberUids", "participantSummary",
+        "lastMessageText", "lastMessageSenderId", "e2eeEnabled", "e2eeFingerprint",
+        "disappearingHours", "pinnedByUids", "archivedByUids", "typingUids",
+        "activeActivityType", "activeSessionId", "createdAt", "updatedAt"
+      ]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Message inside a chat thread with denormalized memberUids.",
+      "type": "object",
+      "properties": {
+        "chatId": { "type": "string" },
+        "senderId": { "type": "string" },
+        "senderName": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "messageType": { "type": "string" },
+        "body": { "type": "string" },
+        "encrypted": { "type": "boolean" },
+        "mediaName": { "type": "string" },
+        "mediaMeta": { "type": "string" },
+        "replyToId": { "type": "string" },
+        "replyPreview": { "type": "string" },
+        "reactionSummary": { "type": "string" },
+        "edited": { "type": "boolean" },
+        "deleted": { "type": "boolean" },
+        "deliveryStatus": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "chatId", "senderId", "senderName", "memberUids", "messageType", "body",
+        "encrypted", "mediaName", "mediaMeta", "replyToId", "replyPreview",
+        "reactionSummary", "edited", "deleted", "deliveryStatus", "createdAt", "updatedAt"
+      ]
+    },
+    "CallLog": {
+      "title": "CallLog",
+      "description": "User call history entry.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "peerUid": { "type": "string" },
+        "peerName": { "type": "string" },
+        "callMode": { "type": "string" },
+        "direction": { "type": "string" },
+        "durationSeconds": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "peerUid", "peerName", "callMode", "direction",
+        "durationSeconds", "createdAt", "updatedAt"
+      ]
+    },
+    "CallSession": {
+      "title": "CallSession",
+      "description": "WebRTC signaling & live screen / dual screen session state.",
+      "type": "object",
+      "properties": {
+        "hostUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "title": { "type": "string" },
+        "callType": { "type": "string" },
+        "status": { "type": "string", "enum": ["RINGING", "ACTIVE", "ENDED"] },
+        "sdpOffer": { "type": "string" },
+        "sdpAnswer": { "type": "string" },
+        "screenShareUids": { "type": "array" },
+        "dualLayout": { "type": "string" },
+        "bandwidthMode": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "hostUid", "memberUids", "title", "callType", "status", "sdpOffer",
+        "sdpAnswer", "screenShareUids", "dualLayout", "bandwidthMode", "createdAt", "updatedAt"
+      ]
+    },
+    "RemoteAnnotation": {
+      "title": "RemoteAnnotation",
+      "description": "Guided remote assistance pointer or temporary stroke.",
+      "type": "object",
+      "properties": {
+        "callId": { "type": "string" },
+        "authorUid": { "type": "string" },
+        "authorName": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "kind": { "type": "string" },
+        "instruction": { "type": "string" },
+        "pointsEncoded": { "type": "string" },
+        "colorHex": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "callId", "authorUid", "authorName", "memberUids", "kind",
+        "instruction", "pointsEncoded", "colorHex", "createdAt"
+      ]
+    },
+    "WatchRoom": {
+      "title": "WatchRoom",
+      "description": "Together Watch synchronized co-watching room.",
+      "type": "object",
+      "properties": {
+        "hostUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "title": { "type": "string" },
+        "privacy": { "type": "string" },
+        "watchMode": { "type": "string" },
+        "videoTitle": { "type": "string" },
+        "youtubeVideoId": { "type": "string" },
+        "playbackState": { "type": "string" },
+        "positionMs": { "type": "integer" },
+        "hostLocked": { "type": "boolean" },
+        "inviteCode": { "type": "string" },
+        "latestReaction": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "hostUid", "memberUids", "title", "privacy", "watchMode", "videoTitle",
+        "youtubeVideoId", "playbackState", "positionMs", "hostLocked", "inviteCode",
+        "latestReaction", "createdAt", "updatedAt"
+      ]
+    },
+    "WorkspaceRoom": {
+      "title": "WorkspaceRoom",
+      "description": "Collaborative notes, tasks, and whiteboard workspace.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "title": { "type": "string" },
+        "sharedNotes": { "type": "string" },
+        "sharedLinks": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid", "memberUids", "title", "sharedNotes", "sharedLinks",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "WorkspaceTask": {
+      "title": "WorkspaceTask",
+      "description": "Shared project task in a collaborative workspace.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string" },
+        "authorUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "title": { "type": "string" },
+        "assigneeName": { "type": "string" },
+        "completed": { "type": "boolean" },
+        "priority": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "workspaceId", "authorUid", "memberUids", "title", "assigneeName",
+        "completed", "priority", "createdAt", "updatedAt"
+      ]
+    },
+    "WorkspaceStroke": {
+      "title": "WorkspaceStroke",
+      "description": "Whiteboard drawing stroke in a collaborative workspace.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string" },
+        "authorUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "pointsEncoded": { "type": "string" },
+        "colorHex": { "type": "string" },
+        "strokeWidth": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "workspaceId", "authorUid", "memberUids", "pointsEncoded",
+        "colorHex", "strokeWidth", "createdAt"
+      ]
+    },
+    "SharedAiSession": {
+      "title": "SharedAiSession",
+      "description": "Personal or multi-participant shared AI session.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "title": { "type": "string" },
+        "mode": { "type": "string" },
+        "contextConsentGranted": { "type": "boolean" },
+        "linkedChatId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid", "memberUids", "title", "mode", "contextConsentGranted",
+        "linkedChatId", "createdAt", "updatedAt"
+      ]
+    },
+    "SharedAiTurn": {
+      "title": "SharedAiTurn",
+      "description": "Prompt or Gemini response inside a shared AI session.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string" },
+        "authorUid": { "type": "string" },
+        "authorName": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "role": { "type": "string", "enum": ["user", "model"] },
+        "text": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "sessionId", "authorUid", "authorName", "memberUids", "role", "text", "createdAt"
+      ]
+    },
+    "AbuseReport": {
+      "title": "AbuseReport",
+      "description": "User-submitted spam or abuse report.",
+      "type": "object",
+      "properties": {
+        "reporterUid": { "type": "string" },
+        "reportedUid": { "type": "string" },
+        "reason": { "type": "string" },
+        "details": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reporterUid", "reportedUid", "reason", "details", "createdAt"]
+    },
+    "StatusUpdate": {
+      "title": "StatusUpdate",
+      "description": "24-hour user status update supporting text, photos, videos, audience privacy, and viewer lists.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string" },
+        "authorName": { "type": "string" },
+        "authorUsername": { "type": "string" },
+        "authorAvatarColorHex": { "type": "string" },
+        "mediaType": { "type": "string", "enum": ["TEXT", "IMAGE", "VIDEO"] },
+        "caption": { "type": "string" },
+        "imageBase64": { "type": "string" },
+        "videoUri": { "type": "string" },
+        "videoDurationMs": { "type": "integer" },
+        "bgColorHex": { "type": "string" },
+        "visibility": { "type": "string", "enum": ["EVERYONE", "CONTACTS", "CONTACTS_EXCEPT", "ONLY_SHARE_WITH"] },
+        "allowedUids": { "type": "array" },
+        "excludedUids": { "type": "array" },
+        "viewerUids": { "type": "array" },
+        "viewerEntries": { "type": "array" },
+        "reactionSummary": { "type": "string" },
+        "expiresAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "authorUid", "authorName", "authorUsername", "authorAvatarColorHex",
+        "mediaType", "caption", "imageBase64", "bgColorHex", "visibility",
+        "viewerUids", "reactionSummary", "expiresAtMs", "createdAt", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPrivate" },
+      "description": "Owner-only private user profile, phone number, privacy, and block settings"
+    },
+    "/public_directory/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Non-PII global directory for username and hashed phone lookup"
+    },
+    "/users/{userId}/contacts/{contactUid}": {
+      "schema": { "$ref": "#/entities/ContactEntry" },
+      "description": "Owner-only saved contacts"
+    },
+    "/users/{userId}/call_logs/{callId}": {
+      "schema": { "$ref": "#/entities/CallLog" },
+      "description": "Owner-only call history"
+    },
+    "/chats/{chatId}": {
+      "schema": { "$ref": "#/entities/ChatThread" },
+      "description": "1-to-1 and group chats"
+    },
+    "/chats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages within a chat thread"
+    },
+    "/calls/{callId}": {
+      "schema": { "$ref": "#/entities/CallSession" },
+      "description": "Live call, WebRTC signaling, and Dual Screen session state"
+    },
+    "/calls/{callId}/annotations/{annotationId}": {
+      "schema": { "$ref": "#/entities/RemoteAnnotation" },
+      "description": "Remote assistance pointers and temporary annotations"
+    },
+    "/watch_rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/WatchRoom" },
+      "description": "Together Watch synchronized co-watching rooms"
+    },
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRoom" },
+      "description": "Collaborative notes and whiteboard workspaces"
+    },
+    "/workspaces/{workspaceId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/WorkspaceTask" },
+      "description": "Shared tasks in a collaborative workspace"
+    },
+    "/workspaces/{workspaceId}/strokes/{strokeId}": {
+      "schema": { "$ref": "#/entities/WorkspaceStroke" },
+      "description": "Whiteboard strokes in a collaborative workspace"
+    },
+    "/shared_ai_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/SharedAiSession" },
+      "description": "Personal and shared AI sessions"
+    },
+    "/shared_ai_sessions/{sessionId}/turns/{turnId}": {
+      "schema": { "$ref": "#/entities/SharedAiTurn" },
+      "description": "Conversation turns in a shared AI session"
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/AbuseReport" },
+      "description": "Spam and abuse reports"
+    },
+    "/statuses/{statusId}": {
+      "schema": { "$ref": "#/entities/StatusUpdate" },
+      "description": "24-hour user status stories with text and optional compressed photo"
+    }
+  }
+}

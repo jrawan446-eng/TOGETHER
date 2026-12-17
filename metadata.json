@@ -1,0 +1,6 @@
+{
+  "name": "TOGETHER",
+  "description": "Global real-time communication, live & dual screen sharing, synchronized watch parties, collaborative workspace, and shared AI assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

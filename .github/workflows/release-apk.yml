@@ -1,0 +1,127 @@
+name: Build & Publish Debug APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Debug APK & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Prepare Android keystore, environment & Gradle wrapper
+        run: |
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+              echo "Restored debug.keystore from debug.keystore.base64"
+            else
+              keytool -genkeypair -v \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+              echo "Generated standard debug.keystore"
+            fi
+          fi
+
+          if [ ! -f .env ] && [ -f .env.example ]; then
+            cp .env.example .env
+            echo "Initialized .env from .env.example"
+          fi
+
+          if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            gradle wrapper
+          fi
+          chmod +x gradlew
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Locate & verify built Debug APK
+        run: |
+          APK_PATH=$(find . -path "*/build/outputs/apk/debug/*.apk" ! -name "*unaligned*" | sort | head -n 1)
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "Error: Could not find built debug APK"
+            exit 1
+          fi
+          cp "$APK_PATH" app-debug.apk
+          ls -lh app-debug.apk
+
+          APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs app-debug.apk
+          fi
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: app-debug.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release with Permanent Download URL
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DOWNLOAD_URL="https://github.com/${{ github.repository }}/releases/latest/download/app-debug.apk"
+          RELEASE_NOTES="Automated debug APK build from commit ${{ github.sha }}.\n\n**Direct APK Download:** ${DOWNLOAD_URL}"
+
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG_NAME="${{ github.ref_name }}"
+            if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+              gh release upload "$TAG_NAME" app-debug.apk --clobber
+              gh release edit "$TAG_NAME" --latest --notes "$(printf '%b' "$RELEASE_NOTES")"
+            else
+              gh release create "$TAG_NAME" app-debug.apk \
+                --title "Release $TAG_NAME" \
+                --latest \
+                --notes "$(printf '%b' "$RELEASE_NOTES")"
+            fi
+          else
+            if gh release view latest >/dev/null 2>&1; then
+              gh release upload latest app-debug.apk --clobber
+              gh release edit latest \
+                --target "${{ github.sha }}" \
+                --latest \
+                --notes "$(printf '%b' "$RELEASE_NOTES")"
+            else
+              gh release create latest app-debug.apk \
+                --target "${{ github.sha }}" \
+                --title "Latest Debug APK" \
+                --latest \
+                --notes "$(printf '%b' "$RELEASE_NOTES")"
+            fi
+          fi
+
+          {
+            echo "## Android Debug APK Published"
+            echo ""
+            echo "**Permanent Direct Download URL:**"
+            echo "${DOWNLOAD_URL}"
+          } >> "$GITHUB_STEP_SUMMARY"

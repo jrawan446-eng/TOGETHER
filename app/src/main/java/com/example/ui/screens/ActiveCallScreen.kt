@@ -1,0 +1,908 @@
+package com.example.ui.screens
+
+import android.Manifest
+import android.app.Activity
+import android.app.PictureInPictureParams
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.util.Rational
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BluetoothAudio
+import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.CloseFullscreen
+import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.Hearing
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.ScreenShare
+import androidx.compose.material.icons.filled.StopScreenShare
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VideocamOff
+import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.findActivity
+import com.example.model.CallSession
+import com.example.model.RemoteAnnotation
+import com.example.screenshare.AudioCallHardwareManager
+import com.example.screenshare.AudioRoute
+import com.example.screenshare.NetworkQuality
+import com.example.screenshare.ScreenShareForegroundService
+import com.example.screenshare.ScreenShareStateHolder
+import com.example.ui.components.PresenceAvatar
+import com.example.ui.theme.AmberGold
+import com.example.ui.theme.AquaTeal
+import com.example.ui.theme.CoralRose
+import com.example.ui.theme.ElectricIndigo
+import com.example.ui.theme.EmeraldLive
+import com.example.ui.theme.ObsidianDeep
+import kotlinx.coroutines.delay
+
+@Composable
+fun ActiveCallScreen(
+    call: CallSession,
+    annotations: List<RemoteAnnotation>,
+    currentUserId: String,
+    hardwareManager: AudioCallHardwareManager,
+    onMinimize: () -> Unit,
+    onEndCall: (Long) -> Unit,
+    onUpdateScreenShare: (Boolean, Boolean) -> Unit,
+    onUpdateLayoutAndBandwidth: (String, String) -> Unit,
+    onAddAnnotation: (String, String, String) -> Unit,
+    onOpenWatchRoom: () -> Unit,
+    onOpenSharedAi: () -> Unit
+) {
+    BackHandler(onBack = onMinimize)
+
+    val context = LocalContext.current
+    val screenShareState by ScreenShareStateHolder.state.collectAsStateWithLifecycle()
+    val networkQuality by hardwareManager.networkQuality.collectAsStateWithLifecycle()
+    val audioRoute by hardwareManager.currentRoute.collectAsStateWithLifecycle()
+
+    var elapsedSeconds by remember(call.id) { mutableLongStateOf(0L) }
+    var micMuted by remember { mutableStateOf(false) }
+    var cameraOn by remember(call.id) { mutableStateOf(call.callType != "VOICE") }
+    var useFrontCamera by remember { mutableStateOf(true) }
+    var showScreenShareConsent by remember { mutableStateOf(false) }
+    var dualPeerStreamEnabled by remember(call.id) { mutableStateOf(call.callType == "DUAL_SCREEN") }
+    var dualPeerPaused by remember { mutableStateOf(false) }
+    var fullSwitchShowMine by remember { mutableStateOf(true) }
+    var remoteAssistMode by remember { mutableStateOf(false) }
+    var instructionDraft by remember { mutableStateOf("") }
+    var pointerNormalized by remember { mutableStateOf<Offset?>(null) }
+    val localDragPoints = remember { mutableStateListOf<Offset>() }
+
+    var hasAudioPerm by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var hasCameraPerm by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val permissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        hasAudioPerm = result[Manifest.permission.RECORD_AUDIO] == true || hasAudioPerm
+        hasCameraPerm = result[Manifest.permission.CAMERA] == true || hasCameraPerm
+    }
+
+    val mediaProjectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            ScreenShareForegroundService.startService(context, result.resultCode, result.data!!)
+            onUpdateScreenShare(true, dualPeerStreamEnabled)
+        }
+    }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+    }
+
+    LaunchedEffect(call.id) {
+        val needed = buildList {
+            if (!hasAudioPerm) add(Manifest.permission.RECORD_AUDIO)
+            if (cameraOn && !hasCameraPerm) add(Manifest.permission.CAMERA)
+        }
+        if (needed.isNotEmpty()) {
+            permissionsLauncher.launch(needed.toTypedArray())
+        }
+        hardwareManager.setAudioRoute(AudioRoute.SPEAKER, micMuted)
+        while (true) {
+            delay(1000L)
+            elapsedSeconds += 1L
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            hardwareManager.resetCallAudio()
+        }
+    }
+
+    if (showScreenShareConsent) {
+        AlertDialog(
+            onDismissRequest = { showScreenShareConsent = false },
+            icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = AmberGold) },
+            title = { Text("Screen Sharing Privacy Notice") },
+            text = {
+                Text(
+                    "Everything displayed on your screen—including incoming notifications, messages, and sensitive apps—will be captured during sharing. Protected DRM video streams appear blank per Android security policy. A persistent indicator stays visible until you stop."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showScreenShareConsent = false
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                            mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+                        }
+                    },
+                    modifier = Modifier.testTag("confirm_screen_share_consent_button")
+                ) {
+                    Text("Start Sharing")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showScreenShareConsent = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianDeep)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(12.dp)
+    ) {
+        // Top Call Bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onMinimize, modifier = Modifier.testTag("minimize_call_button")) {
+                Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Minimize call", tint = Color.White)
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(call.title, style = MaterialTheme.typography.titleMedium, color = Color.White)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val mins = elapsedSeconds / 60
+                    val secs = elapsedSeconds % 60
+                    Text(
+                        text = "%02d:%02d • WebRTC ${call.bandwidthMode}".format(mins, secs),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AquaTeal
+                    )
+                    if (networkQuality != NetworkQuality.HD_OPTIMAL) {
+                        Surface(shape = RoundedCornerShape(8.dp), color = AmberGold.copy(alpha = 0.2f)) {
+                            Text(
+                                text = if (networkQuality == NetworkQuality.RECONNECTING) "Reconnecting..." else "Low Bandwidth Mode",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmberGold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                IconButton(onClick = {
+                    val activity = context.findActivity()
+                    activity?.enterPictureInPictureMode(
+                        PictureInPictureParams.Builder()
+                            .setAspectRatio(Rational(9, 16))
+                            .build()
+                    )
+                }) {
+                    Icon(Icons.Default.PictureInPictureAlt, contentDescription = "Picture in picture", tint = Color.White)
+                }
+            }
+        }
+
+        // Persistent Live Screen Sharing Indicator
+        if (screenShareState.active || dualPeerStreamEnabled) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = if (screenShareState.paused) AmberGold.copy(alpha = 0.2f) else CoralRose.copy(alpha = 0.22f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = when {
+                            screenShareState.active && screenShareState.paused -> "SCREEN SHARE PAUSED"
+                            screenShareState.active && dualPeerStreamEnabled -> "DUAL SCREEN MODE LIVE (${call.dualLayout})"
+                            screenShareState.active -> "LIVE SCREEN SHARING (${screenShareState.width}x${screenShareState.height})"
+                            else -> "DUAL SCREEN STAGE READY"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (screenShareState.paused) AmberGold else Color.White
+                    )
+                    if (screenShareState.active) {
+                        Row {
+                            IconButton(onClick = {
+                                ScreenShareForegroundService.sendAction(
+                                    context,
+                                    if (screenShareState.paused) ScreenShareForegroundService.ACTION_RESUME else ScreenShareForegroundService.ACTION_PAUSE
+                                )
+                            }) {
+                                Icon(
+                                    if (screenShareState.paused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                    contentDescription = "Pause or resume sharing",
+                                    tint = Color.White
+                                )
+                            }
+                            IconButton(onClick = {
+                                ScreenShareForegroundService.sendAction(context, ScreenShareForegroundService.ACTION_STOP)
+                                onUpdateScreenShare(false, dualPeerStreamEnabled)
+                            }) {
+                                Icon(Icons.Default.StopScreenShare, contentDescription = "Stop sharing", tint = CoralRose)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dual Screen Layout & Bandwidth Selector Bar
+        if (screenShareState.active || dualPeerStreamEnabled) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(vertical = 4.dp)
+            ) {
+                items(listOf("SPLIT" to "Split Screen", "PIP" to "PiP Float", "FULL_SWITCH" to "Full Switch")) { (key, label) ->
+                    FilterChip(
+                        selected = call.dualLayout == key,
+                        onClick = { onUpdateLayoutAndBandwidth(key, call.bandwidthMode) },
+                        label = { Text(label) }
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = dualPeerStreamEnabled,
+                        onClick = {
+                            dualPeerStreamEnabled = !dualPeerStreamEnabled
+                            onUpdateScreenShare(screenShareState.active, dualPeerStreamEnabled)
+                        },
+                        label = { Text(if (dualPeerStreamEnabled) "Peer Screen: ON" else "Enable Dual Screen") }
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = remoteAssistMode,
+                        onClick = { remoteAssistMode = !remoteAssistMode },
+                        leadingIcon = { Icon(Icons.Default.Draw, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        label = { Text("Remote Assist") }
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = call.bandwidthMode == "LOW",
+                        onClick = {
+                            val nextBw = when (call.bandwidthMode) {
+                                "AUTO" -> "LOW"
+                                "LOW" -> "HD"
+                                else -> "AUTO"
+                            }
+                            onUpdateLayoutAndBandwidth(call.dualLayout, nextBw)
+                        },
+                        label = { Text("BW: ${call.bandwidthMode}") }
+                    )
+                }
+            }
+        }
+
+        // Main Stage: Dual Screen / Single Screen / Camera Video / Audio Avatar
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .background(Color(0xFF121728))
+                .border(1.dp, Color(0xFF283150), RoundedCornerShape(24.dp))
+        ) {
+            if (screenShareState.active || dualPeerStreamEnabled) {
+                when (call.dualLayout) {
+                    "SPLIT" -> {
+                        Column(
+                            modifier = Modifier.fillMaxSize().padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            ScreenStreamPane(
+                                label = "You • ${if (screenShareState.active) "Live Screen" else "Tap Share Screen"}",
+                                isActive = screenShareState.active,
+                                isPaused = screenShareState.paused,
+                                bitmap = screenShareState.latestBitmap,
+                                accentColor = ElectricIndigo,
+                                modifier = Modifier.weight(1f).fillMaxWidth()
+                            )
+                            if (dualPeerStreamEnabled) {
+                                PeerScreenStreamPane(
+                                    label = "Participant Screen Stream",
+                                    isPaused = dualPeerPaused,
+                                    onTogglePause = { dualPeerPaused = !dualPeerPaused },
+                                    modifier = Modifier.weight(1f).fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+                    "PIP" -> {
+                        Box(modifier = Modifier.fillMaxSize().padding(8.dp)) {
+                            if (fullSwitchShowMine) {
+                                ScreenStreamPane(
+                                    label = "Your Screen (Primary)",
+                                    isActive = screenShareState.active,
+                                    isPaused = screenShareState.paused,
+                                    bitmap = screenShareState.latestBitmap,
+                                    accentColor = ElectricIndigo,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                PeerScreenStreamPane(
+                                    label = "Participant Screen (Primary)",
+                                    isPaused = dualPeerPaused,
+                                    onTogglePause = { dualPeerPaused = !dualPeerPaused },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            if (dualPeerStreamEnabled) {
+                                Surface(
+                                    onClick = { fullSwitchShowMine = !fullSwitchShowMine },
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = Color(0xFF0E1322),
+                                    border = androidx.compose.foundation.BorderStroke(1.5.dp, AquaTeal),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(12.dp)
+                                        .width(126.dp)
+                                        .height(190.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(8.dp)) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            Icon(Icons.Default.SwapHoriz, contentDescription = "Swap screens", tint = AquaTeal)
+                                            Spacer(modifier = Modifier.height(6.dp))
+                                            Text(
+                                                text = if (fullSwitchShowMine) "Partner Screen\n(Tap to swap)" else "Your Screen\n(Tap to swap)",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color.White
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else -> { // FULL_SWITCH
+                        Box(modifier = Modifier.fillMaxSize().padding(8.dp)) {
+                            if (fullSwitchShowMine) {
+                                ScreenStreamPane(
+                                    label = "Full Screen: Your Device",
+                                    isActive = screenShareState.active,
+                                    isPaused = screenShareState.paused,
+                                    bitmap = screenShareState.latestBitmap,
+                                    accentColor = ElectricIndigo,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                PeerScreenStreamPane(
+                                    label = "Full Screen: Participant Device",
+                                    isPaused = dualPeerPaused,
+                                    onTogglePause = { dualPeerPaused = !dualPeerPaused },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Button(
+                                onClick = { fullSwitchShowMine = !fullSwitchShowMine },
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(12.dp)
+                            ) {
+                                Icon(Icons.Default.SwapHoriz, contentDescription = null)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (fullSwitchShowMine) "Switch to Partner" else "Switch to Mine")
+                            }
+                        }
+                    }
+                }
+            } else if (cameraOn && hasCameraPerm) {
+                CameraXPreviewPane(
+                    useFrontCamera = useFrontCamera,
+                    modifier = Modifier.fillMaxSize()
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(14.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "HD Video Active • ${call.memberUids.size} in room",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = EmeraldLive
+                    )
+                }
+            } else {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        PresenceAvatar(call.title, "#6366F1", true, 96.dp)
+                        Text(call.title, style = MaterialTheme.typography.headlineMedium, color = Color.White)
+                        Text(
+                            text = if (call.callType == "VOICE") "Encrypted Voice Channel" else "Camera Off • Tap Share Screen or Camera",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AquaTeal
+                        )
+                    }
+                }
+            }
+
+            // Guided Remote Assistance Annotation Canvas Overlay
+            if (remoteAssistMode) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(call.id) {
+                            detectTapGestures { offset ->
+                                val nx = offset.x / size.width.coerceAtLeast(1)
+                                val ny = offset.y / size.height.coerceAtLeast(1)
+                                pointerNormalized = Offset(nx, ny)
+                                onAddAnnotation("POINTER", "Look right here", "${"%.3f".format(nx)},${"%.3f".format(ny)}")
+                            }
+                        }
+                        .pointerInput(call.id) {
+                            detectDragGestures(
+                                onDragStart = { start ->
+                                    localDragPoints.clear()
+                                    localDragPoints.add(Offset(start.x / size.width.coerceAtLeast(1), start.y / size.height.coerceAtLeast(1)))
+                                },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    val pos = change.position
+                                    localDragPoints.add(Offset(pos.x / size.width.coerceAtLeast(1), pos.y / size.height.coerceAtLeast(1)))
+                                },
+                                onDragEnd = {
+                                    if (localDragPoints.size >= 2) {
+                                        val encoded = localDragPoints.joinToString(";") { "${"%.3f".format(it.x)},${"%.3f".format(it.y)}" }
+                                        onAddAnnotation("STROKE", "Highlighted area", encoded)
+                                    }
+                                    localDragPoints.clear()
+                                }
+                            )
+                        }
+                ) {
+                    // Render synced annotations
+                    annotations.takeLast(8).forEach { ann ->
+                        val pts = ann.pointsEncoded.split(";").mapNotNull { token ->
+                            val xy = token.split(",")
+                            if (xy.size == 2) {
+                                val x = xy[0].toFloatOrNull()
+                                val y = xy[1].toFloatOrNull()
+                                if (x != null && y != null) Offset(x * size.width, y * size.height) else null
+                            } else null
+                        }
+                        if (ann.kind == "POINTER" && pts.isNotEmpty()) {
+                            drawCircle(color = AquaTeal.copy(alpha = 0.35f), radius = 42f, center = pts.first())
+                            drawCircle(color = AquaTeal, radius = 14f, center = pts.first())
+                        } else if (pts.size >= 2) {
+                            val path = Path().apply {
+                                moveTo(pts.first().x, pts.first().y)
+                                pts.drop(1).forEach { lineTo(it.x, it.y) }
+                            }
+                            drawPath(path, color = AmberGold, style = Stroke(width = 7f))
+                        }
+                    }
+                    pointerNormalized?.let { p ->
+                        drawCircle(
+                            color = AquaTeal,
+                            radius = 18f,
+                            center = Offset(p.x * size.width, p.y * size.height)
+                        )
+                    }
+                    if (localDragPoints.size >= 2) {
+                        val path = Path().apply {
+                            moveTo(localDragPoints.first().x * size.width, localDragPoints.first().y * size.height)
+                            localDragPoints.drop(1).forEach {
+                                lineTo(it.x * size.width, it.y * size.height)
+                            }
+                        }
+                        drawPath(path, color = AmberGold, style = Stroke(width = 7f))
+                    }
+                }
+
+                // Step-by-step Remote Assistance instruction bar
+                val latestStep = annotations.lastOrNull { it.instruction.isNotBlank() }
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .padding(10.dp)
+                ) {
+                    if (latestStep != null) {
+                        Text(
+                            text = "${latestStep.authorName}: ${latestStep.instruction}",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = AquaTeal
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = instructionDraft,
+                            onValueChange = { instructionDraft = it.take(120) },
+                            placeholder = { Text("Tap screen or type step instruction...") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Button(onClick = {
+                            if (instructionDraft.isNotBlank()) {
+                                onAddAnnotation("STEP", instructionDraft, "0.5,0.5")
+                                instructionDraft = ""
+                            }
+                        }) {
+                            Text("Guide")
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Secondary Audio & Collaboration Row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = {
+                val next = when (audioRoute) {
+                    AudioRoute.SPEAKER -> AudioRoute.EARPIECE
+                    AudioRoute.EARPIECE -> AudioRoute.BLUETOOTH
+                    AudioRoute.BLUETOOTH -> AudioRoute.SPEAKER
+                }
+                hardwareManager.setAudioRoute(next, micMuted)
+            }) {
+                Icon(
+                    imageVector = when (audioRoute) {
+                        AudioRoute.SPEAKER -> Icons.Default.VolumeUp
+                        AudioRoute.EARPIECE -> Icons.Default.Hearing
+                        AudioRoute.BLUETOOTH -> Icons.Default.BluetoothAudio
+                    },
+                    contentDescription = "Audio route: ${audioRoute.name}",
+                    tint = AquaTeal
+                )
+            }
+            IconButton(onClick = { useFrontCamera = !useFrontCamera }) {
+                Icon(Icons.Default.Cameraswitch, contentDescription = "Switch camera", tint = Color.White)
+            }
+            IconButton(onClick = onOpenWatchRoom) {
+                Icon(Icons.Default.Movie, contentDescription = "Together Watch", tint = AmberGold)
+            }
+            TextButton(onClick = onOpenSharedAi) {
+                Text("Shared AI", color = Color(0xFFC084FC))
+            }
+        }
+
+        // Primary Call Controls Bar
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = Color(0xFF171D30),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp, horizontal = 8.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CallControlCircle(
+                    icon = if (micMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                    label = if (micMuted) "Unmute" else "Mute",
+                    active = !micMuted,
+                    onClick = {
+                        micMuted = !micMuted
+                        hardwareManager.setMuted(micMuted)
+                    }
+                )
+                CallControlCircle(
+                    icon = if (cameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff,
+                    label = "Camera",
+                    active = cameraOn,
+                    onClick = { cameraOn = !cameraOn }
+                )
+                CallControlCircle(
+                    icon = if (screenShareState.active) Icons.Default.StopScreenShare else Icons.Default.ScreenShare,
+                    label = if (screenShareState.active) "Stop Share" else "Share",
+                    active = screenShareState.active,
+                    accent = AquaTeal,
+                    onClick = {
+                        if (screenShareState.active) {
+                            ScreenShareForegroundService.sendAction(context, ScreenShareForegroundService.ACTION_STOP)
+                            onUpdateScreenShare(false, dualPeerStreamEnabled)
+                        } else {
+                            showScreenShareConsent = true
+                        }
+                    }
+                )
+                Surface(
+                    onClick = {
+                        if (screenShareState.active) {
+                            ScreenShareForegroundService.sendAction(context, ScreenShareForegroundService.ACTION_STOP)
+                        }
+                        onEndCall(elapsedSeconds)
+                    },
+                    shape = CircleShape,
+                    color = CoralRose,
+                    modifier = Modifier
+                        .size(54.dp)
+                        .testTag("end_call_button")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Default.CallEnd, contentDescription = "End call", tint = Color.White)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScreenStreamPane(
+    label: String,
+    isActive: Boolean,
+    isPaused: Boolean,
+    bitmap: android.graphics.Bitmap?,
+    accentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xFF0C101B),
+        border = androidx.compose.foundation.BorderStroke(1.5.dp, accentColor),
+        modifier = modifier
+    ) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (isActive && bitmap != null && !isPaused) {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = "Live local screen share",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(Icons.Default.ScreenShare, contentDescription = null, tint = accentColor, modifier = Modifier.size(32.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = if (isPaused) "Stream Paused" else if (isActive) "Capturing Screen..." else "Tap Share to broadcast your screen",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White.copy(alpha = 0.8f)
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = Color.Black.copy(alpha = 0.65f),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp)
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PeerScreenStreamPane(
+    label: String,
+    isPaused: Boolean,
+    onTogglePause: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xFF0F1926),
+        border = androidx.compose.foundation.BorderStroke(1.5.dp, AquaTeal),
+        modifier = modifier
+    ) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Default.Devices, contentDescription = null, tint = AquaTeal, modifier = Modifier.size(34.dp))
+                Text(
+                    text = if (isPaused) "Partner Stream Paused" else "Awaiting Peer WebRTC Screen Frame",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Color.White
+                )
+                Text(
+                    text = "Signaling active via Firestore SDP/ICE • Independent stream controls",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.7f)
+                )
+                TextButton(onClick = onTogglePause) {
+                    Text(if (isPaused) "Resume View" else "Pause Partner View", color = AquaTeal)
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = Color.Black.copy(alpha = 0.65f),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp)
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AquaTeal,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CameraXPreviewPane(
+    useFrontCamera: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val previewView = remember { PreviewView(context) }
+
+    LaunchedEffect(useFrontCamera) {
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+        cameraProviderFuture.addListener({
+            try {
+                val cameraProvider = cameraProviderFuture.get()
+                val preview = Preview.Builder().build().also {
+                    it.surfaceProvider = previewView.surfaceProvider
+                }
+                val selector = if (useFrontCamera) {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_BACK_CAMERA
+                }
+                cameraProvider.unbindAll()
+                cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview)
+            } catch (_: Exception) {
+                // Camera unavailable on device/emulator
+            }
+        }, ContextCompat.getMainExecutor(context))
+    }
+
+    AndroidView(
+        factory = { previewView },
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun CallControlCircle(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    active: Boolean,
+    accent: Color = ElectricIndigo,
+    onClick: () -> Unit
+) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Surface(
+            onClick = onClick,
+            shape = CircleShape,
+            color = if (active) accent.copy(alpha = 0.25f) else Color(0xFF252C44),
+            modifier = Modifier.size(48.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(icon, contentDescription = label, tint = if (active) Color.White else Color(0xFF94A3B8))
+            }
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(label, style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.85f))
+    }
+}
