@@ -21,16 +21,51 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
-      - name: Prepare Android keystore, environment & Gradle wrapper
+      - name: Detect Gradle version from wrapper properties
+        id: gradle-meta
+        run: |
+          GRADLE_VERSION=""
+          if [ -f gradle/wrapper/gradle-wrapper.properties ]; then
+            GRADLE_VERSION=$(sed -n 's/.*gradle-\([0-9][0-9.]*\)\(-\(bin\|all\)\)\{0,1\}\.zip.*/\1/p' gradle/wrapper/gradle-wrapper.properties | head -n 1)
+          fi
+          if [ -z "$GRADLE_VERSION" ]; then
+            GRADLE_VERSION="current"
+          fi
+          echo "version=${GRADLE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Detected Gradle version: ${GRADLE_VERSION}"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.gradle-meta.outputs.version }}
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -n "$SDK_ROOT" ]; then
+            SDKMANAGER=$(find "$SDK_ROOT" -name sdkmanager 2>/dev/null | head -n 1)
+            if [ -n "$SDKMANAGER" ]; then
+              yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            fi
+          fi
+
+      - name: Prepare Android keystore, environment & Firebase config
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
+            if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+              printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
+              echo "Restored debug.keystore from DEBUG_KEYSTORE_BASE64 secret"
+            elif [ -f debug.keystore.base64 ]; then
               base64 -d debug.keystore.base64 > debug.keystore
               echo "Restored debug.keystore from debug.keystore.base64"
             else
@@ -51,17 +86,92 @@ jobs:
             cp .env.example .env
             echo "Initialized .env from .env.example"
           fi
-
-          if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
-            gradle wrapper
+          if [ -n "$GEMINI_API_KEY" ]; then
+            printf '\nGEMINI_API_KEY=%s\n' "$GEMINI_API_KEY" >> .env
+            echo "Injected GEMINI_API_KEY from repository secrets"
           fi
-          chmod +x gradlew
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+          python3 - <<'PYEOF'
+          import base64
+          import glob
+          import json
+          import os
+          import re
+
+          gs_secret = os.environ.get("GOOGLE_SERVICES_JSON", "").strip()
+          app_modules = []
+          for path in sorted(glob.glob("*/build.gradle*")):
+              mod_dir = os.path.dirname(path)
+              content = open(path, encoding="utf-8", errors="ignore").read()
+              if "google-services" in content or "googleServices" in content or mod_dir == "app":
+                  app_modules.append((mod_dir, content))
+
+          if not app_modules and os.path.isdir("app"):
+              app_modules.append(("app", ""))
+
+          for mod_dir, content in app_modules:
+              gs_path = os.path.join(mod_dir, "google-services.json")
+              if os.path.isfile(gs_path):
+                  continue
+              if gs_secret:
+                  if gs_secret.lstrip().startswith("{"):
+                      open(gs_path, "w", encoding="utf-8").write(gs_secret)
+                  else:
+                      open(gs_path, "wb").write(base64.b64decode(gs_secret))
+                  print(f"Wrote {gs_path} from GOOGLE_SERVICES_JSON secret")
+              elif "google-services" in content or "googleServices" in content:
+                  m = (
+                      re.search(r'''applicationId\s*=?\s*["']([^"']+)["']''', content)
+                      or re.search(r'''namespace\s*=?\s*["']([^"']+)["']''', content)
+                  )
+                  pkg = m.group(1) if m else "com.example.app"
+                  placeholder = {
+                      "project_info": {
+                          "project_number": "000000000000",
+                          "project_id": "ci-placeholder-project",
+                          "storage_bucket": "ci-placeholder-project.firebasestorage.app",
+                      },
+                      "client": [
+                          {
+                              "client_info": {
+                                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000",
+                                  "android_client_info": {"package_name": pkg},
+                              },
+                              "oauth_client": [
+                                  {
+                                      "client_id": "000000000000-placeholder.apps.googleusercontent.com",
+                                      "client_type": 3,
+                                  }
+                              ],
+                              "api_key": [
+                                  {"current_key": "AIzaSyPlaceholderKeyForCIBuildOnly0000000"}
+                              ],
+                              "services": {
+                                  "appinvite_service": {
+                                      "other_platform_oauth_client": [
+                                          {
+                                              "client_id": "000000000000-placeholder.apps.googleusercontent.com",
+                                              "client_type": 3,
+                                          }
+                                      ]
+                                  }
+                              },
+                          }
+                      ],
+                      "configuration_version": "1",
+                  }
+                  open(gs_path, "w", encoding="utf-8").write(json.dumps(placeholder, indent=2))
+                  print(f"Generated CI placeholder {gs_path} for {pkg}")
+          PYEOF
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon
+        run: |
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --no-daemon
+          else
+            gradle assembleDebug --no-daemon
+          fi
 
       - name: Locate & verify built Debug APK
         run: |
