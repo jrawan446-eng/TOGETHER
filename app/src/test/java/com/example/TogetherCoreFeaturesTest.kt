@@ -13,6 +13,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.CryptoManager
 import com.example.core.KeystoreCryptoManager
+import com.example.data.AuthRepository
 import com.example.data.local.LocalAccountEntity
 import com.example.data.local.StatusEntity
 import com.example.data.local.TogetherDatabase
@@ -24,6 +25,7 @@ import com.example.p2p.PeerIdentityCard
 import com.example.p2p.TogetherP2pEngine
 import com.example.p2p.applyWorkspaceOp
 import com.example.p2p.mergeStrokesJson
+import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.QrDiscoveryScreen
 import com.example.ui.screens.WorkspaceScreen
 import com.example.ui.theme.TogetherTheme
@@ -314,5 +316,39 @@ class TogetherCoreFeaturesTest {
         composeRule.onNodeWithText("Sara Ahmed").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Start Chat").performScrollTo().performClick()
         assertEquals("sara_99", importedPeer?.username)
+    }
+
+    @Test
+    fun `AuthScreen hides broken Firebase mode and creates P2P account cleanly`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, TogetherDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val authRepo = AuthRepository(context, db.accountDao(), db.settingsDao())
+        var createdUid: String? = null
+
+        try {
+            composeRule.setContent {
+                TogetherTheme(darkTheme = true) {
+                    AuthScreen(
+                        authRepository = authRepo,
+                        savedAccounts = emptyList(),
+                        onAuthSuccess = { createdUid = it }
+                    )
+                }
+            }
+
+            composeRule.onNodeWithTag("auth_mode_production_chip").assertDoesNotExist()
+            composeRule.onNodeWithTag("auth_display_name_input").performScrollTo().performTextInput("Jahangir Ahmed")
+            composeRule.onNodeWithTag("auth_username_input").performScrollTo().performTextInput("@jangi")
+            composeRule.onNodeWithTag("auth_phone_input").performScrollTo().performTextInput("3404141454")
+            composeRule.onNodeWithTag("auth_password_input").performScrollTo().performTextInput("secret123")
+            composeRule.onNodeWithTag("auth_submit_button").performScrollTo().performClick()
+
+            composeRule.waitUntil(timeoutMillis = 5_000L) { createdUid != null }
+            assertNotNull(createdUid)
+        } finally {
+            db.close()
+        }
     }
 }

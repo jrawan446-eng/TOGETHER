@@ -148,4 +148,20 @@ class AuthManagerTest {
         assertEquals(activity, wrapped.findActivity())
         assertNull(context.findActivity())
     }
+
+    @Test
+    fun `registerAccount succeeds without Firebase API key errors even if PRODUCTION mode is passed`() = runBlocking {
+        val result = authRepo.registerAccount(
+            displayName = "Jahangir Ahmed",
+            username = "@jangi",
+            countryCode = "+92",
+            phoneNumber = "3404141454",
+            password = "password123",
+            bio = "Experiencing Together",
+            photoUri = null,
+            authMode = TogetherAuthMode.PRODUCTION
+        )
+        assertTrue(result.isSuccess)
+        assertEquals("jangi", result.getOrThrow().username)
+    }
 }

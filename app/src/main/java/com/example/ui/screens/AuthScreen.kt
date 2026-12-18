@@ -92,7 +92,6 @@ fun AuthScreen(
 ) {
     val scope = rememberCoroutineScope()
     var isCreateAccount by remember { mutableStateOf(savedAccounts.isEmpty()) }
-    var authMode by remember { mutableStateOf(TogetherAuthMode.TESTING) }
     var loginWithPhone by remember { mutableStateOf(false) }
 
     var displayName by remember { mutableStateOf("") }
@@ -209,48 +208,17 @@ fun AuthScreen(
                 }
             }
 
-            // Testing Auth vs Production Firebase Auth Mode Selector
             Surface(
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(
-                    modifier = Modifier.padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Authentication Environment",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = AquaTeal
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        FilterChip(
-                            selected = authMode == TogetherAuthMode.TESTING,
-                            onClick = { authMode = TogetherAuthMode.TESTING },
-                            label = { Text("Testing Auth (Zero-OTP)") },
-                            modifier = Modifier.testTag("auth_mode_testing_chip")
-                        )
-                        FilterChip(
-                            selected = authMode == TogetherAuthMode.PRODUCTION,
-                            onClick = { authMode = TogetherAuthMode.PRODUCTION },
-                            label = { Text("Production Firebase") },
-                            modifier = Modifier.testTag("auth_mode_production_chip")
-                        )
-                    }
-                    Text(
-                        text = if (authMode == TogetherAuthMode.TESTING) {
-                            "Zero-OTP Device & P2P Identity: instant registration on two physical phones with PBKDF2 + Android Keystore + E2EE keys."
-                        } else {
-                            "Uses Firebase Auth email/password provider if enabled in your Firebase project."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Text(
+                    text = "Zero-OTP P2P Encrypted Identity • PBKDF2 + Android Keystore + ECDH",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = AquaTeal,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
             }
 
             // Login vs Create Account Tabs
@@ -309,7 +277,7 @@ fun AuthScreen(
                     value = username,
                     onValueChange = { username = normalizeUsernameInput(it).take(24) },
                     label = { Text("Unique Username") },
-                    prefix = { Text("@") },
+                    placeholder = { Text("username") },
                     leadingIcon = { Icon(Icons.Default.AlternateEmail, contentDescription = null) },
                     singleLine = true,
                     modifier = Modifier
@@ -404,7 +372,7 @@ fun AuthScreen(
                         value = username,
                         onValueChange = { username = normalizeUsernameInput(it).take(24) },
                         label = { Text("Username") },
-                        prefix = { Text("@") },
+                        placeholder = { Text("username") },
                         leadingIcon = { Icon(Icons.Default.AlternateEmail, contentDescription = null) },
                         singleLine = true,
                         modifier = Modifier
@@ -464,7 +432,7 @@ fun AuthScreen(
                                 password = password,
                                 bio = bio,
                                 photoUri = photoUri,
-                                authMode = authMode
+                                authMode = TogetherAuthMode.TESTING
                             )
                         } else {
                             authRepository.loginWithUsernameOrPhone(
@@ -472,7 +440,7 @@ fun AuthScreen(
                                 countryCode = countryCode,
                                 password = password,
                                 usePhoneMode = loginWithPhone,
-                                authMode = authMode
+                                authMode = TogetherAuthMode.TESTING
                             )
                         }
                         isLoading = false

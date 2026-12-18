@@ -11,18 +11,14 @@ import com.example.data.local.AccountDao
 import com.example.data.local.AppSettingsEntity
 import com.example.data.local.LocalAccountEntity
 import com.example.data.local.SettingsDao
-import com.google.firebase.Firebase
-import com.google.firebase.FirebaseApp
-import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.tasks.await
 import java.util.UUID
 
 private const val TAG = "AuthManager"
 
 enum class TogetherAuthMode(val label: String) {
-    TESTING("Testing Auth (Zero-OTP Device & P2P)"),
-    PRODUCTION("Production Firebase Auth")
+    TESTING("P2P Zero-OTP Identity"),
+    PRODUCTION("P2P Encrypted Identity")
 }
 
 tailrec fun Context?.findActivity(): Activity? = when (this) {
@@ -80,7 +76,7 @@ class AuthRepository(
         password: String,
         bio: String,
         photoUri: String?,
-        authMode: TogetherAuthMode
+        authMode: TogetherAuthMode = TogetherAuthMode.TESTING
     ): Result<LocalAccountEntity> {
         val validationError = validateRegistrationInputs(displayName, username, countryCode, phoneNumber, password)
         if (validationError != null) {
@@ -97,13 +93,6 @@ class AuthRepository(
             val existingByPhone = accountDao.getByPhone(e164)
             if (existingByPhone != null) {
                 return Result.failure(IllegalStateException("Phone $e164 is already registered on this device. Switch to Login tab."))
-            }
-
-            if (authMode == TogetherAuthMode.PRODUCTION) {
-                val prodErr = tryProductionFirebaseSignUp(cleanUser, password)
-                if (prodErr != null) {
-                    return Result.failure(IllegalStateException(prodErr))
-                }
             }
 
             val uid = KeystoreCryptoManager.deriveGlobalUserId(e164)
@@ -156,7 +145,7 @@ class AuthRepository(
         countryCode: String,
         password: String,
         usePhoneMode: Boolean,
-        authMode: TogetherAuthMode
+        authMode: TogetherAuthMode = TogetherAuthMode.TESTING
     ): Result<LocalAccountEntity> {
         if (identifier.isBlank()) {
             return Result.failure(IllegalArgumentException(if (usePhoneMode) "Enter your phone number." else "Enter your @username."))
@@ -182,13 +171,6 @@ class AuthRepository(
 
             if (!KeystoreCryptoManager.verifyPassword(password, account.passwordSalt, account.passwordHash)) {
                 return Result.failure(IllegalArgumentException("Incorrect password. Please try again."))
-            }
-
-            if (authMode == TogetherAuthMode.PRODUCTION) {
-                val prodErr = tryProductionFirebaseSignIn(account.usernameLower, password)
-                if (prodErr != null) {
-                    return Result.failure(IllegalStateException(prodErr))
-                }
             }
 
             val updated = account.copy(
@@ -235,51 +217,5 @@ class AuthRepository(
         val currentSettings = settingsDao.getSettings() ?: AppSettingsEntity()
         settingsDao.upsert(currentSettings.copy(activeUserId = null))
         KeystoreCryptoManager.clearEncryptedSession(context)
-        try {
-            if (FirebaseApp.getApps(context).isNotEmpty()) {
-                Firebase.auth.signOut()
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    private suspend fun tryProductionFirebaseSignUp(usernameLower: String, password: String): String? {
-        return try {
-            if (FirebaseApp.getApps(context).isEmpty()) {
-                return "Production Firebase Auth is unavailable in this build. Use Testing Auth mode."
-            }
-            val syntheticEmail = "$usernameLower@users.together.app"
-            Firebase.auth.createUserWithEmailAndPassword(syntheticEmail, password).await()
-            null
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val msg = e.localizedMessage.orEmpty()
-            if ("OPERATION_NOT_ALLOWED" in msg || "not allowed" in msg.lowercase()) {
-                "Firebase Email/Password provider is disabled in Firebase Console. Switch to Testing Auth for zero-OTP testing."
-            } else {
-                msg.ifBlank { "Production Firebase registration failed." }
-            }
-        }
-    }
-
-    private suspend fun tryProductionFirebaseSignIn(usernameLower: String, password: String): String? {
-        return try {
-            if (FirebaseApp.getApps(context).isEmpty()) {
-                return "Production Firebase Auth is unavailable in this build. Use Testing Auth mode."
-            }
-            val syntheticEmail = "$usernameLower@users.together.app"
-            Firebase.auth.signInWithEmailAndPassword(syntheticEmail, password).await()
-            null
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val msg = e.localizedMessage.orEmpty()
-            if ("OPERATION_NOT_ALLOWED" in msg || "not allowed" in msg.lowercase()) {
-                "Firebase Email/Password provider is disabled in Firebase Console. Switch to Testing Auth."
-            } else {
-                msg.ifBlank { "Production Firebase sign-in failed." }
-            }
-        }
     }
 }
