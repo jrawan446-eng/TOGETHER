@@ -98,6 +98,11 @@ class TogetherP2pEngine(
 
     private var queueFlushStarted = false
 
+    @androidx.annotation.VisibleForTesting
+    internal fun setActiveUidForTest(uid: String) {
+        activeUid = uid
+    }
+
     fun startForUser(uid: String) {
         activeUid = uid
         scope.launch {
@@ -117,11 +122,13 @@ class TogetherP2pEngine(
             delay(250L)
             val updatedCard = buildIdentityCard(account)
             lanServer.updateIdentityCard(updatedCard)
+            val myPriv = KeystoreCryptoManager.unsealWithKeystore(account.ecdhPrivateKeyEnc)
             signalingService.start(
                 myCard = updatedCard,
                 usernameLookupKey = account.usernameLower,
                 phoneHashLookupKey = if (account.discoverableByPhone) account.phoneHash else null,
-                customSignalingUrl = if (settings.signalingMode == "CUSTOM_WSS") settings.customSignalingUrl else ""
+                customSignalingUrl = if (settings.signalingMode == "CUSTOM_WSS") settings.customSignalingUrl else "",
+                myPrivateKeyBase64 = myPriv
             )
 
             statusDao.purgeExpired()
@@ -137,6 +144,7 @@ class TogetherP2pEngine(
             networkMonitor.isOnline.collect { online ->
                 if (online && activeUid.isNotBlank()) {
                     flushOfflineQueue()
+                    webRtcManager.restartIceIfActive()
                 }
             }
         }
@@ -451,7 +459,7 @@ class TogetherP2pEngine(
             if (sent) {
                 anyDeliveredToNetwork = true
                 if (localFile != null && localFile.exists() && inlineSmallThumbnail.isEmpty()) {
-                    // Establish WebRTC DataChannel if needed to stream larger file chunks directly P2P
+                    // Establish WebRTC DataChannel if needed to stream larger file/voice chunks P2P (with relay fallback)
                     if (webRtcManager.state.value.activePeerUid != peerUid || !webRtcManager.state.value.dataChannelOpen) {
                         val contact = contactDao.getContact(activeUid, peerUid)
                         webRtcManager.startPeerSession(
@@ -471,11 +479,12 @@ class TogetherP2pEngine(
         chatDao.updateDeliveryStatus(activeUid, msg.id, nextStatus)
     }
 
-    suspend fun retryFailedOrPendingMessage(msg: MessageEntity) {
+    suspend fun retryFailedOrPendingMessage(msg: MessageEntity, resetRetries: Boolean = false) {
         val chat = chatDao.getChat(activeUid, msg.chatId) ?: return
         val file = msg.mediaLocalPath.takeIf { it.isNotBlank() }?.let { File(it) }
-        chatDao.updateDeliveryStatus(activeUid, msg.id, "SENDING")
-        transmitMessageEntity(chat, msg, file)
+        val updated = if (resetRetries) msg.copy(retryCount = 0, deliveryStatus = "SENDING") else msg.copy(deliveryStatus = "SENDING")
+        chatDao.upsertMessage(updated)
+        transmitMessageEntity(chat, updated, file)
     }
 
     suspend fun flushOfflineQueue() {
@@ -773,18 +782,67 @@ class TogetherP2pEngine(
     fun startWebRtcScreenShare(projectionResultIntent: Intent) {
         webRtcManager.startScreenShareTrack(projectionResultIntent)
         val cur = _activeCallSession.value ?: return
-        _activeCallSession.value = cur.copy(
+        val updated = cur.copy(
             screenShareUids = (cur.screenShareUids + activeUid).distinct(),
             callType = if (cur.callType == "DUAL_SCREEN") "DUAL_SCREEN" else "SCREEN_SHARE"
         )
+        _activeCallSession.value = updated
+        sendCallStateSync(updated)
     }
 
     fun stopWebRtcScreenShare() {
         webRtcManager.stopScreenShareTrack()
         val cur = _activeCallSession.value ?: return
-        _activeCallSession.value = cur.copy(
+        val updated = cur.copy(
             screenShareUids = cur.screenShareUids.filter { it != activeUid }
         )
+        _activeCallSession.value = updated
+        sendCallStateSync(updated)
+    }
+
+    fun updateCallLayoutAndBandwidth(callId: String, layout: String, bandwidth: String) {
+        val cur = _activeCallSession.value ?: return
+        if (cur.id != callId) return
+        val updated = cur.copy(dualLayout = layout, bandwidthMode = bandwidth)
+        _activeCallSession.value = updated
+        sendCallStateSync(updated)
+    }
+
+    fun updateCallDualPeerMode(callId: String, dualPeerEnabled: Boolean) {
+        val cur = _activeCallSession.value ?: return
+        if (cur.id != callId) return
+        val updated = cur.copy(
+            callType = if (dualPeerEnabled) "DUAL_SCREEN" else if (cur.screenShareUids.isNotEmpty()) "SCREEN_SHARE" else "VIDEO"
+        )
+        _activeCallSession.value = updated
+        sendCallStateSync(updated)
+    }
+
+    private fun sendCallStateSync(session: CallSession) {
+        scope.launch {
+            val account = accountDao.getAccount(activeUid) ?: return@launch
+            val payload = JSONObject()
+                .put("callId", session.id)
+                .put("callType", session.callType)
+                .put("dualLayout", session.dualLayout)
+                .put("bandwidthMode", session.bandwidthMode)
+                .put("screenShareUids", JSONArray(session.screenShareUids))
+                .toString()
+            session.memberUids.filter { it != activeUid }.forEach { peer ->
+                dispatchEnvelope(
+                    peer,
+                    P2pEnvelope(
+                        packetId = "cstate_${session.id}_${System.currentTimeMillis()}_$peer",
+                        type = P2pPacketTypes.CALL_STATE_SYNC,
+                        senderUid = activeUid,
+                        senderName = account.displayName,
+                        targetUid = peer,
+                        payloadJson = payload
+                    ),
+                    allowQueue = false
+                )
+            }
+        }
     }
 
     fun sendRemoteAnnotation(call: CallSession, authorName: String, kind: String, instruction: String, pointsEncoded: String) {
@@ -901,7 +959,106 @@ class TogetherP2pEngine(
                     targetUid = peerUid,
                     payloadJson = payload
                 ),
-                allowQueue = false
+                allowQueue = true
+            )
+        }
+    }
+
+    suspend fun recordAndSendStatusView(statusId: String) {
+        val cur = statusDao.getStatus(activeUid, statusId) ?: return
+        val acc = accountDao.getAccount(activeUid) ?: return
+        val viewedAt = System.currentTimeMillis()
+        val viewers = cur.viewerUidsCsv.fromCsv().toMutableList()
+        val alreadyViewed = activeUid in viewers
+        if (!alreadyViewed) {
+            viewers.add(activeUid)
+            val entry = "$activeUid|${acc.displayName}|$viewedAt"
+            val entries = (cur.viewerEntriesCsv.fromCsv().filterNot { it.startsWith("$activeUid|") } + entry).distinct()
+            statusDao.upsert(cur.copy(viewerUidsCsv = viewers.toCsv(), viewerEntriesCsv = entries.toCsv()))
+        }
+        if (cur.authorUid != activeUid && !alreadyViewed) {
+            val payload = JSONObject()
+                .put("statusId", cur.id)
+                .put("viewerUid", activeUid)
+                .put("viewerName", acc.displayName)
+                .put("viewerUsername", acc.username)
+                .put("viewedAtMs", viewedAt)
+                .toString()
+            dispatchEnvelope(
+                targetUid = cur.authorUid,
+                envelope = P2pEnvelope(
+                    packetId = "sv_${cur.id}_$activeUid",
+                    type = P2pPacketTypes.STATUS_VIEW,
+                    senderUid = activeUid,
+                    senderName = acc.displayName,
+                    senderUsername = acc.username,
+                    senderPublicKey = acc.ecdhPublicKey,
+                    targetUid = cur.authorUid,
+                    payloadJson = payload
+                ),
+                allowQueue = true
+            )
+        }
+    }
+
+    suspend fun reactAndSendStatusReaction(statusId: String, emoji: String) {
+        val cur = statusDao.getStatus(activeUid, statusId) ?: return
+        val acc = accountDao.getAccount(activeUid) ?: return
+        val label = "$emoji (${acc.displayName})"
+        val tokens = cur.reactionSummary.split(" • ").filter { it.isNotBlank() }.toMutableList()
+        tokens.removeAll { it.endsWith("(${acc.displayName})") }
+        tokens.add(label)
+        val updatedSummary = tokens.joinToString(" • ")
+        statusDao.upsert(cur.copy(reactionSummary = updatedSummary))
+
+        val targets = if (cur.authorUid != activeUid) listOf(cur.authorUid) else emptyList()
+        targets.forEach { targetUid ->
+            val payload = JSONObject()
+                .put("statusId", cur.id)
+                .put("reactorUid", activeUid)
+                .put("reactorName", acc.displayName)
+                .put("emoji", emoji)
+                .toString()
+            dispatchEnvelope(
+                targetUid = targetUid,
+                envelope = P2pEnvelope(
+                    packetId = "sr_${cur.id}_${activeUid}_${System.currentTimeMillis()}",
+                    type = P2pPacketTypes.STATUS_REACT,
+                    senderUid = activeUid,
+                    senderName = acc.displayName,
+                    senderPublicKey = acc.ecdhPublicKey,
+                    targetUid = targetUid,
+                    payloadJson = payload
+                ),
+                allowQueue = true
+            )
+        }
+    }
+
+    suspend fun broadcastWorkspaceOp(room: ExperienceRoomEntity, opType: String, strokeObj: JSONObject? = null, targetId: String = "", erased: Boolean = false, clearTimestampMs: Long = 0L) {
+        experienceRoomDao.upsert(room)
+        val account = accountDao.getAccount(activeUid) ?: return
+        val payload = JSONObject().apply {
+            put("roomId", room.id)
+            put("op", opType)
+            if (strokeObj != null) put("stroke", strokeObj)
+            if (targetId.isNotBlank()) put("strokeId", targetId)
+            put("erased", erased)
+            if (clearTimestampMs > 0L) put("clearTimestampMs", clearTimestampMs)
+            put("updatedAtMs", room.updatedAtMs)
+        }.toString()
+        room.memberUidsCsv.fromCsv().filter { it != activeUid }.forEach { peerUid ->
+            dispatchEnvelope(
+                peerUid,
+                P2pEnvelope(
+                    packetId = "wsop_${room.id}_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}",
+                    type = P2pPacketTypes.WORKSPACE_OP,
+                    senderUid = activeUid,
+                    senderName = account.displayName,
+                    targetUid = peerUid,
+                    payloadJson = payload
+                ),
+                allowQueue = true
             )
         }
     }
@@ -925,18 +1082,19 @@ class TogetherP2pEngine(
                 return true
             }
         }
-        // 3. Fallback to E2EE zero-storage relay (ntfy.sh / custom WSS)
+        // 3. Fallback to ECDH/E2EE zero-storage relay (ntfy.sh / custom WSS)
         if (!networkMonitor.isOnline.value && allowQueue) {
             return false
         }
-        val relayed = signalingService.sendEnvelopeToPeer(targetUid, envelope)
+        val peerPubKey = peer?.ecdhPublicKey?.ifBlank { null } ?: contact?.ecdhPublicKey.orEmpty()
+        val relayed = signalingService.sendEnvelopeToPeer(targetUid, envelope, peerPubKey)
         if (relayed) {
             networkMonitor.recordMessageSent(viaP2pDirect = false, bytes = envelope.toJsonString().length.toLong())
         }
         return relayed
     }
 
-    private suspend fun handleIncomingEnvelope(env: P2pEnvelope, viaDirectLan: Boolean) {
+    internal suspend fun handleIncomingEnvelope(env: P2pEnvelope, viaDirectLan: Boolean) {
         if (activeUid.isBlank() || env.senderUid == activeUid) return
         if (!signalingService.markSeen(env.packetId) && viaDirectLan) {
             // Note: still allow WebRTC SDP/ICE even if packetId was seen via one transport; deduplication mainly protects chat inserts
@@ -994,6 +1152,19 @@ class TogetherP2pEngine(
             P2pPacketTypes.CALL_ACCEPT -> {
                 _activeCallSession.value = _activeCallSession.value?.copy(status = "ACTIVE")
             }
+            P2pPacketTypes.CALL_STATE_SYNC -> {
+                val cur = _activeCallSession.value
+                val callId = obj.optString("callId")
+                if (cur != null && cur.id == callId) {
+                    val shareArr = obj.optJSONArray("screenShareUids")?.toStringList().orEmpty()
+                    _activeCallSession.value = cur.copy(
+                        callType = obj.optString("callType", cur.callType),
+                        dualLayout = obj.optString("dualLayout", cur.dualLayout),
+                        bandwidthMode = obj.optString("bandwidthMode", cur.bandwidthMode),
+                        screenShareUids = shareArr
+                    )
+                }
+            }
             P2pPacketTypes.CALL_REJECT, P2pPacketTypes.CALL_END -> {
                 if (_incomingCallInvite.value?.callerUid == env.senderUid) {
                     _incomingCallInvite.value = null
@@ -1006,12 +1177,13 @@ class TogetherP2pEngine(
             P2pPacketTypes.RTC_OFFER -> {
                 val sdp = obj.optString("sdp")
                 if (sdp.isNotBlank()) {
-                    val callType = _activeCallSession.value?.callType ?: "VIDEO"
+                    val activeCall = _activeCallSession.value
+                    val callType = activeCall?.callType ?: (_incomingCallInvite.value?.callType ?: "VIDEO")
                     webRtcManager.handleIncomingOffer(
                         senderUid = env.senderUid,
                         sdpText = sdp,
-                        enableAudio = _activeCallSession.value != null,
-                        enableVideo = _activeCallSession.value != null && callType != "VOICE"
+                        enableAudio = activeCall != null,
+                        enableVideo = activeCall != null && callType != "VOICE"
                     )
                 }
             }
@@ -1021,6 +1193,9 @@ class TogetherP2pEngine(
             }
             P2pPacketTypes.RTC_ICE -> {
                 webRtcManager.handleIncomingIce(env.payloadJson)
+            }
+            P2pPacketTypes.MEDIA_CHUNK -> {
+                webRtcManager.handleIncomingMediaChunk(env)
             }
             P2pPacketTypes.CALL_ANNOTATION -> {
                 val ann = RemoteAnnotation(
@@ -1035,8 +1210,15 @@ class TogetherP2pEngine(
                 _callAnnotations.value = _callAnnotations.value + ann
             }
             P2pPacketTypes.WATCH_SYNC, P2pPacketTypes.WORKSPACE_SYNC -> {
+                val roomId = obj.optString("id")
+                if (roomId.isBlank()) return
+                val existing = experienceRoomDao.getRoom(activeUid, roomId)
+                val incomingStrokes = obj.optString("strokesJson", "[]")
+                val mergedStrokes = if (existing != null && env.type == P2pPacketTypes.WORKSPACE_SYNC) {
+                    mergeStrokesJson(existing.strokesJson, incomingStrokes)
+                } else incomingStrokes
                 val room = ExperienceRoomEntity(
-                    id = obj.optString("id"),
+                    id = roomId,
                     ownerUid = activeUid,
                     roomType = obj.optString("roomType", if (env.type == P2pPacketTypes.WATCH_SYNC) "WATCH" else "WORKSPACE"),
                     title = obj.optString("title", "Shared Room"),
@@ -1054,12 +1236,24 @@ class TogetherP2pEngine(
                     sharedNotes = obj.optString("sharedNotes", ""),
                     sharedLinks = obj.optString("sharedLinks", ""),
                     tasksJson = obj.optString("tasksJson", "[]"),
-                    strokesJson = obj.optString("strokesJson", "[]"),
-                    updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis())
+                    strokesJson = mergedStrokes,
+                    updatedAtMs = maxOf(existing?.updatedAtMs ?: 0L, obj.optLong("updatedAtMs", System.currentTimeMillis()))
                 )
-                if (room.id.isNotBlank()) {
-                    experienceRoomDao.upsert(room)
-                }
+                experienceRoomDao.upsert(room)
+            }
+            P2pPacketTypes.WORKSPACE_OP -> {
+                val roomId = obj.optString("roomId")
+                val cur = experienceRoomDao.getRoom(activeUid, roomId) ?: return
+                val op = obj.optString("op")
+                val updatedJson = applyWorkspaceOp(
+                    currentStrokesJson = cur.strokesJson,
+                    op = op,
+                    strokeObj = obj.optJSONObject("stroke"),
+                    strokeId = obj.optString("strokeId"),
+                    erased = obj.optBoolean("erased", false),
+                    clearTimestampMs = obj.optLong("clearTimestampMs", 0L)
+                )
+                experienceRoomDao.upsert(cur.copy(strokesJson = updatedJson, updatedAtMs = System.currentTimeMillis()))
             }
             P2pPacketTypes.STATUS_POST -> {
                 val st = StatusEntity(
@@ -1082,6 +1276,30 @@ class TogetherP2pEngine(
                     expiresAtMs = obj.optLong("expiresAtMs", System.currentTimeMillis() + 86_400_000L)
                 )
                 if (st.id.isNotBlank()) statusDao.upsert(st)
+            }
+            P2pPacketTypes.STATUS_VIEW -> {
+                val statusId = obj.optString("statusId")
+                val viewerUid = obj.optString("viewerUid", env.senderUid)
+                val viewerName = obj.optString("viewerName", env.senderName)
+                val viewedAtMs = obj.optLong("viewedAtMs", System.currentTimeMillis())
+                if (statusId.isBlank() || viewerUid.isBlank()) return
+                val cur = statusDao.getStatus(activeUid, statusId) ?: return
+                val viewers = cur.viewerUidsCsv.fromCsv().toMutableList()
+                val newEntry = "$viewerUid|$viewerName|$viewedAtMs"
+                if (viewerUid !in viewers) viewers.add(viewerUid)
+                val entries = (cur.viewerEntriesCsv.fromCsv().filterNot { it.startsWith("$viewerUid|") } + newEntry).distinct()
+                statusDao.upsert(cur.copy(viewerUidsCsv = viewers.toCsv(), viewerEntriesCsv = entries.toCsv()))
+            }
+            P2pPacketTypes.STATUS_REACT -> {
+                val statusId = obj.optString("statusId")
+                val reactorName = obj.optString("reactorName", env.senderName)
+                val emoji = obj.optString("emoji")
+                if (statusId.isBlank() || emoji.isBlank()) return
+                val cur = statusDao.getStatus(activeUid, statusId) ?: return
+                val tokens = cur.reactionSummary.split(" • ").filter { it.isNotBlank() }.toMutableList()
+                tokens.removeAll { it.endsWith("($reactorName)") }
+                tokens.add("$emoji ($reactorName)")
+                statusDao.upsert(cur.copy(reactionSummary = tokens.joinToString(" • ")))
             }
         }
     }
@@ -1162,7 +1380,11 @@ class TogetherP2pEngine(
         var localMediaPath = ""
         if (inlineBase64.isNotBlank()) {
             try {
-                val mediaDir = File(appContext.filesDir, "media").apply { mkdirs() }
+                val mediaDir = if (mediaType == "VOICE") {
+                    File(appContext.filesDir, "media/voice")
+                } else {
+                    File(appContext.filesDir, "media")
+                }.apply { mkdirs() }
                 val safeName = mediaName.ifBlank { "${messageId}.bin" }.replace(Regex("[^A-Za-z0-9._-]"), "_")
                 val dest = File(mediaDir, "${messageId}_$safeName")
                 dest.writeBytes(Base64.decode(inlineBase64, Base64.NO_WRAP))
@@ -1290,6 +1512,64 @@ class TogetherP2pEngine(
         webRtcManager.closeSession()
         networkMonitor.release()
     }
+}
+
+fun mergeStrokesJson(existingJson: String, incomingJson: String): String {
+    val map = linkedMapOf<String, JSONObject>()
+    listOf(existingJson, incomingJson).forEach { raw ->
+        val arr = try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val id = item.optString("id")
+            if (id.isBlank()) continue
+            val prev = map[id]
+            if (prev == null) {
+                map[id] = item
+            } else {
+                val mergedErased = prev.optBoolean("erased", false) || item.optBoolean("erased", false)
+                val ts = maxOf(prev.optLong("timestampMs", 0L), item.optLong("timestampMs", 0L))
+                map[id] = JSONObject(item.toString()).put("erased", mergedErased).put("timestampMs", ts)
+            }
+        }
+    }
+    val sorted = map.values.sortedWith(compareBy<JSONObject> { it.optLong("timestampMs", 0L) }.thenBy { it.optString("id") })
+    return JSONArray(sorted).toString()
+}
+
+fun applyWorkspaceOp(
+    currentStrokesJson: String,
+    op: String,
+    strokeObj: JSONObject? = null,
+    strokeId: String = "",
+    erased: Boolean = false,
+    clearTimestampMs: Long = 0L
+): String {
+    val arr = try { JSONArray(currentStrokesJson) } catch (_: Exception) { JSONArray() }
+    val map = linkedMapOf<String, JSONObject>()
+    for (i in 0 until arr.length()) {
+        val item = arr.optJSONObject(i) ?: continue
+        val id = item.optString("id")
+        if (id.isNotBlank()) map[id] = item
+    }
+    when (op) {
+        "UPSERT" -> if (strokeObj != null) {
+            val id = strokeObj.optString("id")
+            if (id.isNotBlank()) map[id] = strokeObj
+        }
+        "SET_ERASED" -> if (strokeId.isNotBlank()) {
+            map[strokeId]?.put("erased", erased)
+        }
+        "CLEAR" -> {
+            val cutoff = if (clearTimestampMs > 0L) clearTimestampMs else System.currentTimeMillis()
+            map.values.forEach { obj ->
+                if (obj.optLong("timestampMs", 0L) <= cutoff) {
+                    obj.put("erased", true)
+                }
+            }
+        }
+    }
+    val sorted = map.values.sortedWith(compareBy<JSONObject> { it.optLong("timestampMs", 0L) }.thenBy { it.optString("id") })
+    return JSONArray(sorted).toString()
 }
 
 fun PeerIdentityCard.toPublicProfile(): PublicProfile = PublicProfile(

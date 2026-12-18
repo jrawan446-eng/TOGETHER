@@ -3,12 +3,15 @@ package com.example.ui.screens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -43,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.UiState
 import com.example.model.CallLog
@@ -57,6 +61,7 @@ import com.example.ui.theme.EmeraldLive
 import java.text.SimpleDateFormat
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CallsTabScreen(
     callLogsState: UiState<List<CallLog>>,
@@ -183,7 +188,10 @@ fun CallsTabScreen(
             Column {
                 Text("Call History", style = MaterialTheme.typography.titleMedium)
                 Spacer(modifier = Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     listOf("ALL" to "All", "MISSED" to "Missed", "DUAL_SCREEN" to "Dual Screen").forEach { (key, label) ->
                         FilterChip(
                             selected = filter == key,
@@ -268,7 +276,7 @@ fun CallsTabScreen(
             }
         }
 
-        item { Spacer(modifier = Modifier.height(72.dp)) }
+        item { Spacer(modifier = Modifier.height(24.dp)) }
     }
 }
 
@@ -284,15 +292,16 @@ private fun CallQuickButton(
         onClick = onClick,
         shape = RoundedCornerShape(14.dp),
         color = tint.copy(alpha = 0.14f),
-        modifier = modifier
+        modifier = modifier.heightIn(min = 64.dp)
     ) {
         Column(
             modifier = Modifier.padding(vertical = 12.dp, horizontal = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
             Icon(icon, contentDescription = label, tint = tint)
             Spacer(modifier = Modifier.height(4.dp))
-            Text(label, style = MaterialTheme.typography.labelLarge, color = tint)
+            Text(label, style = MaterialTheme.typography.labelLarge, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

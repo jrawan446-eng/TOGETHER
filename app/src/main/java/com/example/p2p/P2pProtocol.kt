@@ -121,8 +121,11 @@ object P2pPacketTypes {
     const val CALL_ANNOTATION = "CALL_ANNOTATION"
     const val WATCH_SYNC = "WATCH_SYNC"
     const val WORKSPACE_SYNC = "WORKSPACE_SYNC"
+    const val WORKSPACE_OP = "WORKSPACE_OP"
+    const val CALL_STATE_SYNC = "CALL_STATE_SYNC"
     const val STATUS_POST = "STATUS_POST"
     const val STATUS_VIEW = "STATUS_VIEW"
+    const val STATUS_REACT = "STATUS_REACT"
 }
 
 data class P2pEnvelope(

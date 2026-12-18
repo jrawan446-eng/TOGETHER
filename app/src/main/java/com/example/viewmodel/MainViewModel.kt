@@ -470,12 +470,17 @@ class MainViewModel(
         engine.webRtcManager.setVideoEnabled(enabled)
     }
 
+    fun ensureCallMediaPermissions(enableAudio: Boolean, enableVideo: Boolean) {
+        engine.webRtcManager.ensureLocalMediaAfterPermission(enableAudio, enableVideo)
+    }
+
     fun updateCallScreenShare(call: CallSession, sharingActive: Boolean, dualPeerEnabled: Boolean) {
         if (!sharingActive) engine.stopWebRtcScreenShare()
+        engine.updateCallDualPeerMode(call.id, dualPeerEnabled)
     }
 
     fun updateCallLayoutAndBandwidth(callId: String, layout: String, bandwidth: String) {
-        // Handled reactively in ActiveCallScreen
+        engine.updateCallLayoutAndBandwidth(callId, layout, bandwidth)
     }
 
     fun addRemoteAnnotation(call: CallSession, kind: String, instruction: String, pointsEncoded: String) {
@@ -634,25 +639,120 @@ class MainViewModel(
         }
     }
 
+    private val workspaceRedoStacks = mutableMapOf<String, MutableList<String>>()
+    private val _redoCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val activeWorkspaceCanRedo: StateFlow<Boolean> =
+        combine(_activeWorkspaceId, _redoCounts) { wsId, counts ->
+            wsId != null && (counts[wsId] ?: 0) > 0
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), false)
+
     fun addWhiteboardStroke(workspace: WorkspaceRoom, pointsEncoded: String, colorHex: String, strokeWidth: Double) {
+        addWorkspaceOperation(
+            workspace = workspace,
+            toolType = "PEN",
+            pointsEncoded = pointsEncoded,
+            colorHex = colorHex,
+            strokeWidth = strokeWidth
+        )
+    }
+
+    fun addWorkspaceOperation(
+        workspace: WorkspaceRoom,
+        toolType: String,
+        pointsEncoded: String,
+        colorHex: String,
+        strokeWidth: Double,
+        textContent: String = ""
+    ) {
         viewModelScope.launch {
             val existing = engine.experienceRoomDao.getRoom(currentUserId, workspace.id) ?: return@launch
-            val arr = try { JSONArray(existing.strokesJson) } catch (_: Exception) { JSONArray() }
-            arr.put(
-                JSONObject()
-                    .put("id", "s_${UUID.randomUUID().toString().take(8)}")
-                    .put("pointsEncoded", pointsEncoded)
-                    .put("colorHex", colorHex)
-                    .put("strokeWidth", strokeWidth)
+            val now = System.currentTimeMillis()
+            val strokeId = "s_${UUID.randomUUID().toString().take(8)}"
+            val strokeObj = JSONObject()
+                .put("id", strokeId)
+                .put("authorUid", currentUserId)
+                .put("toolType", toolType)
+                .put("textContent", textContent)
+                .put("pointsEncoded", pointsEncoded)
+                .put("colorHex", colorHex)
+                .put("strokeWidth", strokeWidth)
+                .put("timestampMs", now)
+                .put("erased", false)
+            val updatedJson = com.example.p2p.applyWorkspaceOp(
+                currentStrokesJson = existing.strokesJson,
+                op = "UPSERT",
+                strokeObj = strokeObj
             )
-            engine.syncExperienceRoom(existing.copy(strokesJson = arr.toString(), updatedAtMs = System.currentTimeMillis()))
+            workspaceRedoStacks[workspace.id]?.clear()
+            _redoCounts.value = _redoCounts.value + (workspace.id to 0)
+            engine.broadcastWorkspaceOp(
+                room = existing.copy(strokesJson = updatedJson, updatedAtMs = now),
+                opType = "UPSERT",
+                strokeObj = strokeObj
+            )
+        }
+    }
+
+    fun undoWorkspace(workspaceId: String) {
+        viewModelScope.launch {
+            val existing = engine.experienceRoomDao.getRoom(currentUserId, workspaceId) ?: return@launch
+            val lastActive = parseStrokes(existing, includeErased = false).lastOrNull() ?: return@launch
+            val updatedJson = com.example.p2p.applyWorkspaceOp(
+                currentStrokesJson = existing.strokesJson,
+                op = "SET_ERASED",
+                strokeId = lastActive.id,
+                erased = true
+            )
+            val stack = workspaceRedoStacks.getOrPut(workspaceId) { mutableListOf() }
+            stack.add(lastActive.id)
+            _redoCounts.value = _redoCounts.value + (workspaceId to stack.size)
+            engine.broadcastWorkspaceOp(
+                room = existing.copy(strokesJson = updatedJson, updatedAtMs = System.currentTimeMillis()),
+                opType = "SET_ERASED",
+                targetId = lastActive.id,
+                erased = true
+            )
+        }
+    }
+
+    fun redoWorkspace(workspaceId: String) {
+        viewModelScope.launch {
+            val stack = workspaceRedoStacks[workspaceId] ?: return@launch
+            if (stack.isEmpty()) return@launch
+            val targetId = stack.removeAt(stack.lastIndex)
+            _redoCounts.value = _redoCounts.value + (workspaceId to stack.size)
+            val existing = engine.experienceRoomDao.getRoom(currentUserId, workspaceId) ?: return@launch
+            val updatedJson = com.example.p2p.applyWorkspaceOp(
+                currentStrokesJson = existing.strokesJson,
+                op = "SET_ERASED",
+                strokeId = targetId,
+                erased = false
+            )
+            engine.broadcastWorkspaceOp(
+                room = existing.copy(strokesJson = updatedJson, updatedAtMs = System.currentTimeMillis()),
+                opType = "SET_ERASED",
+                targetId = targetId,
+                erased = false
+            )
         }
     }
 
     fun clearWhiteboard(workspaceId: String, strokes: List<WorkspaceStroke>) {
         viewModelScope.launch {
             val existing = engine.experienceRoomDao.getRoom(currentUserId, workspaceId) ?: return@launch
-            engine.syncExperienceRoom(existing.copy(strokesJson = "[]", updatedAtMs = System.currentTimeMillis()))
+            val cutoff = System.currentTimeMillis()
+            val updatedJson = com.example.p2p.applyWorkspaceOp(
+                currentStrokesJson = existing.strokesJson,
+                op = "CLEAR",
+                clearTimestampMs = cutoff
+            )
+            workspaceRedoStacks[workspaceId]?.clear()
+            _redoCounts.value = _redoCounts.value + (workspaceId to 0)
+            engine.broadcastWorkspaceOp(
+                room = existing.copy(strokesJson = updatedJson, updatedAtMs = cutoff),
+                opType = "CLEAR",
+                clearTimestampMs = cutoff
+            )
         }
     }
 
@@ -732,21 +832,13 @@ class MainViewModel(
 
     fun markStatusViewed(status: StatusUpdate) {
         viewModelScope.launch {
-            val cur = engine.statusDao.getStatus(currentUserId, status.id) ?: return@launch
-            val viewers = cur.viewerUidsCsv.fromCsv().toMutableList()
-            if (currentUserId !in viewers) {
-                viewers.add(currentUserId)
-                val entry = "$currentUserId|${myAccount.value?.displayName ?: "Me"}|${System.currentTimeMillis()}"
-                val entries = (cur.viewerEntriesCsv.fromCsv() + entry).distinct()
-                engine.statusDao.upsert(cur.copy(viewerUidsCsv = viewers.toCsv(), viewerEntriesCsv = entries.toCsv()))
-            }
+            engine.recordAndSendStatusView(status.id)
         }
     }
 
     fun reactToStatus(status: StatusUpdate, emoji: String) {
         viewModelScope.launch {
-            val cur = engine.statusDao.getStatus(currentUserId, status.id) ?: return@launch
-            engine.statusDao.upsert(cur.copy(reactionSummary = "$emoji (${cur.authorName})"))
+            engine.reactAndSendStatusReaction(status.id, emoji)
         }
     }
 
@@ -918,18 +1010,24 @@ private fun parseTasks(room: ExperienceRoomEntity): List<WorkspaceTask> {
     }
 }
 
-private fun parseStrokes(room: ExperienceRoomEntity): List<WorkspaceStroke> {
+private fun parseStrokes(room: ExperienceRoomEntity, includeErased: Boolean = false): List<WorkspaceStroke> {
     return try {
         val arr = JSONArray(room.strokesJson)
-        (0 until arr.length()).map { i ->
+        (0 until arr.length()).mapNotNull { i ->
             val obj = arr.getJSONObject(i)
+            val erased = obj.optBoolean("erased", false)
+            if (!includeErased && erased) return@mapNotNull null
             WorkspaceStroke(
                 id = obj.optString("id"),
                 workspaceId = room.id,
-                authorUid = room.hostUid,
+                authorUid = obj.optString("authorUid", room.hostUid),
+                toolType = obj.optString("toolType", "PEN"),
+                textContent = obj.optString("textContent", ""),
                 pointsEncoded = obj.optString("pointsEncoded"),
                 colorHex = obj.optString("colorHex", "#6366F1"),
-                strokeWidth = obj.optDouble("strokeWidth", 6.0)
+                strokeWidth = obj.optDouble("strokeWidth", 6.0),
+                timestampMs = obj.optLong("timestampMs", 0L),
+                erased = erased
             )
         }
     } catch (_: Exception) {

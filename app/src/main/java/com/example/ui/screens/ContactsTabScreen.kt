@@ -9,12 +9,15 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,6 +33,7 @@ import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Search
@@ -43,6 +47,8 @@ import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -77,6 +83,7 @@ import com.example.ui.theme.AquaTeal
 import com.example.ui.theme.CoralRose
 import com.example.ui.theme.ElectricIndigo
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ContactsTabScreen(
     myProfile: UserPrivate?,
@@ -161,8 +168,8 @@ fun ContactsTabScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text("Contacts & Identity", style = MaterialTheme.typography.headlineLarge)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Contacts & Identity", style = MaterialTheme.typography.headlineLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Wifi, contentDescription = null, tint = AquaTeal, modifier = Modifier.size(14.dp))
                         Spacer(modifier = Modifier.width(4.dp))
@@ -258,7 +265,10 @@ fun ContactsTabScreen(
                     Spacer(modifier = Modifier.height(8.dp))
                     Text("Last Seen Privacy", style = MaterialTheme.typography.labelMedium)
                     Spacer(modifier = Modifier.height(4.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         listOf("EVERYONE", "CONTACTS", "NOBODY").forEach { mode ->
                             FilterChip(
                                 selected = myProfile.lastSeenVisibility == mode,
@@ -291,23 +301,30 @@ fun ContactsTabScreen(
                     Spacer(modifier = Modifier.width(8.dp))
                     Button(
                         onClick = { onSearchGlobal(searchQuery) },
-                        modifier = Modifier.testTag("global_search_button")
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("global_search_button")
                     ) {
                         Text("Find")
                     }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Button(
                         onClick = onOpenQrDiscovery,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                         modifier = Modifier
                             .weight(1f)
+                            .heightIn(min = 48.dp)
                             .testTag("scan_qr_button")
                     ) {
-                        Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("QR Connect")
+                        Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("QR Scan", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = {
@@ -318,13 +335,15 @@ fun ContactsTabScreen(
                             if (granted) onSyncDeviceContacts()
                             else contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
                         },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                         modifier = Modifier
                             .weight(1f)
+                            .heightIn(min = 48.dp)
                             .testTag("sync_device_contacts_button")
                     ) {
-                        Icon(Icons.Default.Contacts, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Sync Phone")
+                        Icon(Icons.Default.Contacts, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("Contacts", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = {
@@ -338,13 +357,15 @@ fun ContactsTabScreen(
                             }
                             context.startActivity(Intent.createChooser(shareIntent, "Invite to TOGETHER"))
                         },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                         modifier = Modifier
                             .weight(1f)
+                            .heightIn(min = 48.dp)
                             .testTag("invite_friends_button")
                     ) {
-                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Invite")
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("Invite", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -394,16 +415,24 @@ fun ContactsTabScreen(
                 } else {
                     items(contactsState.data, key = { it.contactUid }) { contact ->
                         val isBlocked = contact.contactUid in blocked
+                        var menuOpen by remember { mutableStateOf(false) }
                         GlassCard {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 PresenceAvatar(contact.displayName, contact.avatarColorHex, !isBlocked, 44.dp)
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(contact.displayName, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        text = contact.displayName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                     Text(
                                         text = "@${contact.username} ${if (isBlocked) "• Blocked" else ""}",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = if (isBlocked) CoralRose else MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = if (isBlocked) CoralRose else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 IconButton(onClick = { onToggleFavorite(contact) }) {
@@ -419,15 +448,37 @@ fun ContactsTabScreen(
                                 IconButton(onClick = { onCallContact(contact.contactUid, contact.displayName, true) }) {
                                     Icon(Icons.Default.Videocam, contentDescription = "Video call", tint = ElectricIndigo)
                                 }
-                                IconButton(onClick = { onToggleBlock(contact.contactUid) }) {
-                                    Icon(
-                                        Icons.Default.Block,
-                                        contentDescription = if (isBlocked) "Unblock" else "Block",
-                                        tint = if (isBlocked) CoralRose else MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                IconButton(onClick = { reportTarget = contact.contactUid to contact.displayName }) {
-                                    Icon(Icons.Default.Flag, contentDescription = "Report user", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Box {
+                                    IconButton(onClick = { menuOpen = true }) {
+                                        Icon(Icons.Default.MoreVert, contentDescription = "More contact actions")
+                                    }
+                                    DropdownMenu(
+                                        expanded = menuOpen,
+                                        onDismissRequest = { menuOpen = false }
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text(if (isBlocked) "Unblock User" else "Block User") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    Icons.Default.Block,
+                                                    contentDescription = null,
+                                                    tint = if (isBlocked) AquaTeal else CoralRose
+                                                )
+                                            },
+                                            onClick = {
+                                                menuOpen = false
+                                                onToggleBlock(contact.contactUid)
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Report User") },
+                                            leadingIcon = { Icon(Icons.Default.Flag, contentDescription = null) },
+                                            onClick = {
+                                                menuOpen = false
+                                                reportTarget = contact.contactUid to contact.displayName
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -488,7 +539,7 @@ fun ContactsTabScreen(
             }
         }
 
-        item { Spacer(modifier = Modifier.height(72.dp)) }
+        item { Spacer(modifier = Modifier.height(24.dp)) }
     }
 }
 

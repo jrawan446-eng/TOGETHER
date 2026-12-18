@@ -216,9 +216,13 @@ data class WorkspaceStroke(
     val workspaceId: String = "",
     val authorUid: String = "",
     val memberUids: List<String> = emptyList(),
+    val toolType: String = "PEN", // PEN, ERASER, LINE, ARROW, RECT, CIRCLE, TEXT
+    val textContent: String = "",
     val pointsEncoded: String = "",
     val colorHex: String = "#6366F1",
     val strokeWidth: Double = 6.0,
+    val timestampMs: Long = 0L,
+    val erased: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null
 )
 

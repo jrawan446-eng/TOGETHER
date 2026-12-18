@@ -56,6 +56,7 @@ import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -77,9 +78,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -163,6 +167,7 @@ fun ChatDetailScreen(
     val clipboard = LocalClipboardManager.current
     var draftText by remember { mutableStateOf("") }
     var aiPrivateMode by remember { mutableStateOf(false) }
+    var showAiScopeChips by remember { mutableStateOf(false) }
     var showAiDisabledDialog by remember { mutableStateOf(false) }
     var showSearchBar by remember { mutableStateOf(false) }
     var showAttachBar by remember { mutableStateOf(false) }
@@ -170,8 +175,8 @@ fun ChatDetailScreen(
     var showDisappearingDialog by remember { mutableStateOf(false) }
     var showContactShareDialog by remember { mutableStateOf(false) }
     var forwardCandidate by remember { mutableStateOf<DecryptedChatMessage?>(null) }
-    var isRecordingVoice by remember { mutableStateOf(false) }
-    var playingMsgId by remember { mutableStateOf<String?>(null) }
+    val voiceRecState by hardwareManager.voiceRecordingState.collectAsStateWithLifecycle()
+    val voicePlayState by hardwareManager.voicePlaybackState.collectAsStateWithLifecycle()
 
     LaunchedEffect(editingTarget) {
         if (editingTarget != null) {
@@ -217,7 +222,7 @@ fun ChatDetailScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            isRecordingVoice = hardwareManager.startVoiceNoteRecording()
+            hardwareManager.startVoiceNoteRecording()
         }
     }
 
@@ -536,19 +541,22 @@ fun ChatDetailScreen(
                                 MessageBubbleItem(
                                     message = msg,
                                     isMine = msg.raw.senderId == currentUserId,
-                                    isPlayingVoice = playingMsgId == msg.raw.id,
+                                    voicePlaybackState = voicePlayState,
                                     transferProgress = transferProgress[msg.raw.id],
-                                    onPlayVoice = { path ->
-                                        if (playingMsgId == msg.raw.id) {
-                                            hardwareManager.stopVoiceNotePlayback()
-                                            playingMsgId = null
-                                        } else {
-                                            playingMsgId = msg.raw.id
-                                            hardwareManager.playAudioFile(path) {
-                                                playingMsgId = null
+                                    onToggleVoicePlayPause = { path ->
+                                        if (voicePlayState.playingMessageId == msg.raw.id) {
+                                            if (voicePlayState.isPlaying) {
+                                                hardwareManager.pauseAudioPlayback()
+                                            } else if (voicePlayState.isPaused) {
+                                                hardwareManager.resumeAudioPlayback()
+                                            } else {
+                                                hardwareManager.playAudioFile(path, msg.raw.id)
                                             }
+                                        } else {
+                                            hardwareManager.playAudioFile(path, msg.raw.id)
                                         }
                                     },
+                                    onSeekVoice = { posMs -> hardwareManager.seekAudioPlayback(posMs) },
                                     onOpenMediaFile = { path -> openLocalMediaFile(context, path) },
                                     onCancelTransfer = { onCancelTransfer(msg.raw.id) },
                                     onRetry = { onRetryMessage(msg.raw.id) },
@@ -651,151 +659,243 @@ fun ChatDetailScreen(
             }
         }
 
-        // Dual Send Composer: (1) Send to Peer / Group, (2) Send to AI Chat (Private or Shared)
+        // Dual Send Composer + Live Voice Recorder Bar
         Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 4.dp) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                if (draftText.isNotBlank()) {
+                if (aiEnabled && draftText.isNotBlank() && showAiScopeChips) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = !aiPrivateMode,
-                                onClick = { aiPrivateMode = false },
-                                label = { Text("AI: Shared in Chat") }
-                            )
-                            FilterChip(
-                                selected = aiPrivateMode,
-                                onClick = { aiPrivateMode = true },
-                                label = { Text("AI: Private Only Me") }
-                            )
-                        }
+                        FilterChip(
+                            selected = !aiPrivateMode,
+                            onClick = { aiPrivateMode = false },
+                            label = { Text("AI: Shared in Chat") }
+                        )
+                        FilterChip(
+                            selected = aiPrivateMode,
+                            onClick = { aiPrivateMode = true },
+                            label = { Text("AI: Private Only Me") }
+                        )
                     }
                 }
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(
-                        onClick = { showAttachBar = !showAttachBar },
-                        modifier = Modifier.testTag("chat_attach_button")
-                    ) {
-                        Icon(Icons.Default.AttachFile, contentDescription = "Attachments")
-                    }
-
-                    OutlinedTextField(
-                        value = draftText,
-                        onValueChange = { draftText = it },
-                        placeholder = { Text(if (isRecordingVoice) "Recording voice note..." else "Message or ask AI...") },
-                        maxLines = 4,
-                        shape = RoundedCornerShape(22.dp),
+                if (voiceRecState.isRecording) {
+                    Row(
                         modifier = Modifier
-                            .weight(1f)
-                            .testTag("chat_message_input")
-                    )
-
-                    Spacer(modifier = Modifier.width(4.dp))
-
-                    if (draftText.isNotBlank()) {
-                        // Send Option 2: Send to AI inside this conversation
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         IconButton(
-                            onClick = {
-                                if (!aiEnabled) {
-                                    showAiDisabledDialog = true
-                                } else {
-                                    onSendAiInChat(draftText, aiPrivateMode)
-                                    draftText = ""
-                                }
-                            },
-                            modifier = Modifier.testTag("chat_send_ai_button")
+                            onClick = { hardwareManager.cancelVoiceNoteRecording() },
+                            modifier = Modifier.testTag("chat_voice_cancel_button")
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(CircleShape)
-                                    .background(if (aiEnabled) VioletPulse else MaterialTheme.colorScheme.surfaceVariant),
-                                contentAlignment = Alignment.Center
+                            Icon(Icons.Default.Delete, contentDescription = "Cancel voice note", tint = CoralRose)
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.AutoAwesome,
-                                    contentDescription = "Send to AI inside chat",
-                                    tint = if (aiEnabled) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(if (voiceRecState.isPaused) AmberGold else CoralRose)
                                 )
+                                val mins = voiceRecState.elapsedSeconds / 60
+                                val secs = voiceRecState.elapsedSeconds % 60
+                                Text(
+                                    text = "%02d:%02d".format(mins, secs),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (voiceRecState.isPaused) AmberGold else MaterialTheme.colorScheme.onSurface
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(24.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    val bars = if (voiceRecState.amplitudes.isEmpty()) List(14) { 0.25f } else voiceRecState.amplitudes.takeLast(18)
+                                    bars.forEach { amp ->
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height((6 + (amp * 18f)).dp)
+                                                .clip(RoundedCornerShape(2.dp))
+                                                .background(AquaTeal)
+                                        )
+                                    }
+                                }
                             }
                         }
 
-                        // Send Option 1: Send directly to Peer / Group
                         IconButton(
                             onClick = {
-                                onSendMessage("TEXT", draftText, "", "")
-                                draftText = ""
+                                if (voiceRecState.isPaused) {
+                                    hardwareManager.resumeVoiceNoteRecording()
+                                } else {
+                                    hardwareManager.pauseVoiceNoteRecording()
+                                }
                             },
-                            modifier = Modifier.testTag("chat_send_button")
+                            modifier = Modifier.testTag("chat_voice_pause_button")
+                        ) {
+                            Icon(
+                                imageVector = if (voiceRecState.isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                contentDescription = if (voiceRecState.isPaused) "Resume recording" else "Pause recording",
+                                tint = AmberGold
+                            )
+                        }
+
+                        IconButton(
+                            onClick = {
+                                val (file, secs) = hardwareManager.stopVoiceNoteRecording()
+                                if (file != null) {
+                                    onSendMessage(
+                                        "VOICE",
+                                        "Voice note (${secs}s)",
+                                        file.name,
+                                        "${file.absolutePath}|${secs}s"
+                                    )
+                                }
+                            },
+                            modifier = Modifier.testTag("chat_voice_send_button")
                         ) {
                             Box(
                                 modifier = Modifier
                                     .size(40.dp)
                                     .clip(CircleShape)
-                                    .background(ElectricIndigo),
+                                    .background(AquaTeal),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.Send,
-                                    contentDescription = "Send to peer or group",
+                                    contentDescription = "Send voice message",
                                     tint = Color.White,
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
-                    } else {
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         IconButton(
-                            onClick = {
-                                if (isRecordingVoice) {
-                                    val (file, secs) = hardwareManager.stopVoiceNoteRecording()
-                                    isRecordingVoice = false
-                                    if (file != null) {
-                                        onSendMessage(
-                                            "VOICE",
-                                            "Voice note (${secs}s)",
-                                            file.name,
-                                            "${file.absolutePath}|${secs}s"
+                            onClick = { showAttachBar = !showAttachBar },
+                            modifier = Modifier.testTag("chat_attach_button")
+                        ) {
+                            Icon(Icons.Default.AttachFile, contentDescription = "Attachments")
+                        }
+
+                        OutlinedTextField(
+                            value = draftText,
+                            onValueChange = { draftText = it },
+                            placeholder = { Text(if (aiEnabled) "Message or ask AI..." else "Message...") },
+                            maxLines = 4,
+                            shape = RoundedCornerShape(22.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("chat_message_input")
+                        )
+
+                        Spacer(modifier = Modifier.width(4.dp))
+
+                        if (draftText.isNotBlank()) {
+                            if (aiEnabled) {
+                                IconButton(
+                                    onClick = {
+                                        if (!showAiScopeChips) {
+                                            showAiScopeChips = true
+                                        }
+                                        onSendAiInChat(draftText, aiPrivateMode)
+                                        draftText = ""
+                                    },
+                                    modifier = Modifier.testTag("chat_send_ai_button")
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(CircleShape)
+                                            .background(VioletPulse),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.AutoAwesome,
+                                            contentDescription = if (aiPrivateMode) "Ask AI (Private)" else "Ask AI (Shared)",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
-                                } else {
+                                }
+                            }
+
+                            IconButton(
+                                onClick = {
+                                    onSendMessage("TEXT", draftText, "", "")
+                                    draftText = ""
+                                },
+                                modifier = Modifier.testTag("chat_send_button")
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(ElectricIndigo),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = "Send to peer or group",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        } else {
+                            IconButton(
+                                onClick = {
                                     val micGranted = ContextCompat.checkSelfPermission(
                                         context,
                                         Manifest.permission.RECORD_AUDIO
                                     ) == PackageManager.PERMISSION_GRANTED
                                     if (micGranted) {
-                                        isRecordingVoice = hardwareManager.startVoiceNoteRecording()
+                                        hardwareManager.startVoiceNoteRecording()
                                     } else {
                                         micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                     }
-                                }
-                            },
-                            modifier = Modifier.testTag("chat_voice_record_button")
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(CircleShape)
-                                    .background(if (isRecordingVoice) CoralRose else AquaTeal),
-                                contentAlignment = Alignment.Center
+                                },
+                                modifier = Modifier.testTag("chat_voice_record_button")
                             ) {
-                                Icon(
-                                    imageVector = if (isRecordingVoice) Icons.Default.Stop else Icons.Default.Mic,
-                                    contentDescription = if (isRecordingVoice) "Stop recording" else "Record voice message",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(AquaTeal),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Mic,
+                                        contentDescription = "Record voice message",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -860,9 +960,10 @@ private fun AttachOption(
 private fun MessageBubbleItem(
     message: DecryptedChatMessage,
     isMine: Boolean,
-    isPlayingVoice: Boolean,
+    voicePlaybackState: com.example.screenshare.VoicePlaybackUiState,
     transferProgress: Float?,
-    onPlayVoice: (String) -> Unit,
+    onToggleVoicePlayPause: (String) -> Unit,
+    onSeekVoice: (Int) -> Unit,
     onOpenMediaFile: (String) -> Unit,
     onCancelTransfer: () -> Unit,
     onRetry: () -> Unit,
@@ -945,24 +1046,59 @@ private fun MessageBubbleItem(
 
                     if (message.raw.messageType == "VOICE" && !message.raw.deleted) {
                         val filePath = message.localMediaPath.ifBlank { message.raw.mediaMeta.substringBefore("|") }
-                        val duration = message.raw.mediaMeta.substringAfter("|", "Voice")
+                        val fallbackDuration = message.raw.mediaMeta.substringAfter("|", "Voice")
+                        val isThisTrack = voicePlaybackState.playingMessageId == message.raw.id
+                        val isCurrentlyPlaying = isThisTrack && voicePlaybackState.isPlaying
+                        val posMs = if (isThisTrack) voicePlaybackState.positionMs else 0
+                        val durMs = if (isThisTrack && voicePlaybackState.durationMs > 0) voicePlaybackState.durationMs else 1
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clickable { if (filePath.isNotBlank()) onPlayVoice(filePath) }
-                                .padding(vertical = 4.dp)
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Icon(
-                                imageVector = if (isPlayingVoice) Icons.Default.Stop else Icons.Default.PlayArrow,
-                                contentDescription = "Play voice note",
-                                tint = if (isMine) Color.White else AquaTeal
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = if (filePath.isBlank()) "Voice note pending transfer..." else "Voice message • $duration",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = if (isMine) Color.White else MaterialTheme.colorScheme.onSurface
-                            )
+                            IconButton(
+                                onClick = { if (filePath.isNotBlank()) onToggleVoicePlayPause(filePath) },
+                                enabled = filePath.isNotBlank()
+                            ) {
+                                Icon(
+                                    imageVector = if (isCurrentlyPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = if (isCurrentlyPlaying) "Pause voice note" else "Play voice note",
+                                    tint = if (isMine) Color.White else AquaTeal
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                if (filePath.isBlank()) {
+                                    Text(
+                                        text = "Voice message downloading...",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isMine) Color.White else MaterialTheme.colorScheme.onSurface
+                                    )
+                                } else {
+                                    Slider(
+                                        value = if (isThisTrack) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f,
+                                        onValueChange = { fraction ->
+                                            if (isThisTrack) onSeekVoice((fraction * durMs).toInt())
+                                        },
+                                        colors = SliderDefaults.colors(
+                                            thumbColor = if (isMine) Color.White else AquaTeal,
+                                            activeTrackColor = if (isMine) Color.White else AquaTeal
+                                        ),
+                                        modifier = Modifier.height(26.dp)
+                                    )
+                                    val timeLabel = if (isThisTrack) {
+                                        "%d:%02d / %d:%02d".format(
+                                            (posMs / 1000) / 60, (posMs / 1000) % 60,
+                                            (durMs / 1000) / 60, (durMs / 1000) % 60
+                                        )
+                                    } else {
+                                        "Voice note • $fallbackDuration"
+                                    }
+                                    Text(
+                                        text = timeLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isMine) Color.White.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
                         }
                     } else if (message.raw.messageType == "IMAGE" && !message.raw.deleted) {
                         val bitmap = remember(message.localMediaPath) {
@@ -1084,14 +1220,17 @@ private fun MessageBubbleItem(
                             color = statusColor
                         )
                         if (isMine && (message.raw.deliveryStatus == "FAILED" || message.raw.deliveryStatus == "PENDING")) {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "Retry sending message",
-                                tint = CoralRose,
-                                modifier = Modifier
-                                    .size(16.dp)
-                                    .clickable { onRetry() }
-                            )
+                            IconButton(
+                                onClick = onRetry,
+                                modifier = Modifier.testTag("retry_message_${message.raw.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Retry sending message",
+                                    tint = CoralRose,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }

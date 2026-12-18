@@ -10,9 +10,15 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.io.File
 
 enum class AudioRoute {
@@ -27,8 +33,25 @@ enum class NetworkQuality {
     RECONNECTING
 }
 
+data class VoiceRecordingUiState(
+    val isRecording: Boolean = false,
+    val isPaused: Boolean = false,
+    val elapsedSeconds: Int = 0,
+    val amplitudes: List<Float> = emptyList(),
+    val filePath: String = ""
+)
+
+data class VoicePlaybackUiState(
+    val playingMessageId: String? = null,
+    val isPlaying: Boolean = false,
+    val isPaused: Boolean = false,
+    val positionMs: Int = 0,
+    val durationMs: Int = 0
+)
+
 class AudioCallHardwareManager(context: Context) {
     private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val connectivityManager =
         appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -39,10 +62,19 @@ class AudioCallHardwareManager(context: Context) {
     private val _currentRoute = MutableStateFlow(AudioRoute.SPEAKER)
     val currentRoute: StateFlow<AudioRoute> = _currentRoute.asStateFlow()
 
+    private val _voiceRecordingState = MutableStateFlow(VoiceRecordingUiState())
+    val voiceRecordingState: StateFlow<VoiceRecordingUiState> = _voiceRecordingState.asStateFlow()
+
+    private val _voicePlaybackState = MutableStateFlow(VoicePlaybackUiState())
+    val voicePlaybackState: StateFlow<VoicePlaybackUiState> = _voicePlaybackState.asStateFlow()
+
     private var mediaRecorder: MediaRecorder? = null
     private var mediaPlayer: MediaPlayer? = null
     private var currentRecordingFile: File? = null
-    private var recordingStartMs: Long = 0L
+    private var accumulatedRecordingMs: Long = 0L
+    private var segmentStartMs: Long = 0L
+    private var recordingTickerJob: Job? = null
+    private var playbackTickerJob: Job? = null
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -149,10 +181,14 @@ class AudioCallHardwareManager(context: Context) {
         }
     }
 
+    fun voiceMediaDirectory(): File = File(appContext.filesDir, "media/voice").apply { mkdirs() }
+
     fun startVoiceNoteRecording(): Boolean {
         return try {
             stopVoiceNotePlayback()
-            val file = File(appContext.cacheDir, "voice_${System.currentTimeMillis()}.m4a")
+            cancelVoiceNoteRecording()
+            val dir = voiceMediaDirectory()
+            val file = File(dir, "voice_${System.currentTimeMillis()}.m4a")
             currentRecordingFile = file
             val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 MediaRecorder(appContext)
@@ -171,50 +207,209 @@ class AudioCallHardwareManager(context: Context) {
                 start()
             }
             mediaRecorder = recorder
-            recordingStartMs = System.currentTimeMillis()
+            accumulatedRecordingMs = 0L
+            segmentStartMs = System.currentTimeMillis()
+            _voiceRecordingState.value = VoiceRecordingUiState(
+                isRecording = true,
+                isPaused = false,
+                elapsedSeconds = 0,
+                amplitudes = emptyList(),
+                filePath = file.absolutePath
+            )
+            startRecordingTicker()
             true
         } catch (e: Exception) {
             Log.e("AudioCallHardware", "Failed to start voice note recording", e)
+            _voiceRecordingState.value = VoiceRecordingUiState()
             false
         }
     }
 
+    private fun startRecordingTicker() {
+        recordingTickerJob?.cancel()
+        recordingTickerJob = scope.launch {
+            while (_voiceRecordingState.value.isRecording) {
+                val cur = _voiceRecordingState.value
+                if (!cur.isPaused) {
+                    val activeElapsedMs = accumulatedRecordingMs + (System.currentTimeMillis() - segmentStartMs)
+                    val amp = try {
+                        ((mediaRecorder?.maxAmplitude ?: 0) / 18_000f).coerceIn(0.10f, 1.0f)
+                    } catch (_: Exception) {
+                        0.15f
+                    }
+                    val bars = (cur.amplitudes + amp).takeLast(28)
+                    _voiceRecordingState.value = cur.copy(
+                        elapsedSeconds = (activeElapsedMs / 1000L).toInt(),
+                        amplitudes = bars
+                    )
+                }
+                delay(120L)
+            }
+        }
+    }
+
+    fun pauseVoiceNoteRecording() {
+        if (!_voiceRecordingState.value.isRecording || _voiceRecordingState.value.isPaused) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                mediaRecorder?.pause()
+                accumulatedRecordingMs += (System.currentTimeMillis() - segmentStartMs).coerceAtLeast(0L)
+                _voiceRecordingState.value = _voiceRecordingState.value.copy(isPaused = true)
+            }
+        } catch (e: Exception) {
+            Log.w("AudioCallHardware", "Pause recording warning: ${e.message}")
+        }
+    }
+
+    fun resumeVoiceNoteRecording() {
+        if (!_voiceRecordingState.value.isRecording || !_voiceRecordingState.value.isPaused) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                mediaRecorder?.resume()
+                segmentStartMs = System.currentTimeMillis()
+                _voiceRecordingState.value = _voiceRecordingState.value.copy(isPaused = false)
+            }
+        } catch (e: Exception) {
+            Log.w("AudioCallHardware", "Resume recording warning: ${e.message}")
+        }
+    }
+
+    fun cancelVoiceNoteRecording() {
+        recordingTickerJob?.cancel()
+        recordingTickerJob = null
+        try {
+            mediaRecorder?.apply {
+                try { stop() } catch (_: Exception) {}
+                release()
+            }
+        } catch (_: Exception) {
+        }
+        mediaRecorder = null
+        currentRecordingFile?.let { f ->
+            if (f.exists()) f.delete()
+        }
+        currentRecordingFile = null
+        accumulatedRecordingMs = 0L
+        _voiceRecordingState.value = VoiceRecordingUiState()
+    }
+
     fun stopVoiceNoteRecording(): Pair<File?, Int> {
+        recordingTickerJob?.cancel()
+        recordingTickerJob = null
         return try {
-            val durationSec = ((System.currentTimeMillis() - recordingStartMs) / 1000L).toInt().coerceAtLeast(1)
+            val totalMs = if (_voiceRecordingState.value.isPaused) {
+                accumulatedRecordingMs
+            } else {
+                accumulatedRecordingMs + (System.currentTimeMillis() - segmentStartMs).coerceAtLeast(0L)
+            }
+            val durationSec = (totalMs / 1000L).toInt().coerceAtLeast(1)
             mediaRecorder?.apply {
                 stop()
                 release()
             }
             mediaRecorder = null
-            currentRecordingFile to durationSec
+            val outFile = currentRecordingFile
+            currentRecordingFile = null
+            accumulatedRecordingMs = 0L
+            _voiceRecordingState.value = VoiceRecordingUiState()
+            outFile to durationSec
         } catch (e: Exception) {
             Log.w("AudioCallHardware", "Stop recording error: ${e.message}")
             mediaRecorder?.release()
             mediaRecorder = null
+            _voiceRecordingState.value = VoiceRecordingUiState()
             null to 0
         }
     }
 
-    fun playAudioFile(path: String, onFinished: () -> Unit) {
+    fun playAudioFile(path: String, messageId: String = path, onFinished: () -> Unit = {}) {
         try {
             stopVoiceNotePlayback()
             val player = MediaPlayer().apply {
                 setDataSource(path)
                 prepare()
                 setOnCompletionListener {
+                    stopVoiceNotePlayback()
                     onFinished()
                 }
                 start()
             }
             mediaPlayer = player
+            _voicePlaybackState.value = VoicePlaybackUiState(
+                playingMessageId = messageId,
+                isPlaying = true,
+                isPaused = false,
+                positionMs = 0,
+                durationMs = player.duration.coerceAtLeast(1)
+            )
+            startPlaybackTicker()
         } catch (e: Exception) {
             Log.w("AudioCallHardware", "Playback failed: ${e.message}")
+            _voicePlaybackState.value = VoicePlaybackUiState()
             onFinished()
         }
     }
 
+    private fun startPlaybackTicker() {
+        playbackTickerJob?.cancel()
+        playbackTickerJob = scope.launch {
+            while (mediaPlayer != null) {
+                val p = mediaPlayer ?: break
+                val cur = _voicePlaybackState.value
+                try {
+                    _voicePlaybackState.value = cur.copy(
+                        isPlaying = p.isPlaying,
+                        positionMs = p.currentPosition.coerceAtLeast(0),
+                        durationMs = p.duration.coerceAtLeast(1)
+                    )
+                } catch (_: Exception) {
+                    break
+                }
+                delay(150L)
+            }
+        }
+    }
+
+    fun pauseAudioPlayback() {
+        val p = mediaPlayer ?: return
+        try {
+            if (p.isPlaying) {
+                p.pause()
+                _voicePlaybackState.value = _voicePlaybackState.value.copy(
+                    isPlaying = false,
+                    isPaused = true,
+                    positionMs = p.currentPosition.coerceAtLeast(0)
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun resumeAudioPlayback() {
+        val p = mediaPlayer ?: return
+        try {
+            p.start()
+            _voicePlaybackState.value = _voicePlaybackState.value.copy(
+                isPlaying = true,
+                isPaused = false
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    fun seekAudioPlayback(positionMs: Int) {
+        val p = mediaPlayer ?: return
+        try {
+            val clamped = positionMs.coerceIn(0, p.duration.coerceAtLeast(1))
+            p.seekTo(clamped)
+            _voicePlaybackState.value = _voicePlaybackState.value.copy(positionMs = clamped)
+        } catch (_: Exception) {
+        }
+    }
+
     fun stopVoiceNotePlayback() {
+        playbackTickerJob?.cancel()
+        playbackTickerJob = null
         try {
             mediaPlayer?.apply {
                 if (isPlaying) stop()
@@ -223,6 +418,7 @@ class AudioCallHardwareManager(context: Context) {
         } catch (_: Exception) {
         } finally {
             mediaPlayer = null
+            _voicePlaybackState.value = VoicePlaybackUiState()
         }
     }
 
@@ -232,8 +428,7 @@ class AudioCallHardwareManager(context: Context) {
         } catch (_: Exception) {
         }
         stopVoiceNotePlayback()
-        mediaRecorder?.release()
-        mediaRecorder = null
+        cancelVoiceNoteRecording()
         resetCallAudio()
     }
 }

@@ -8,9 +8,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -32,11 +35,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowOutward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.CropSquare
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.filled.HorizontalRule
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.Title
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
@@ -62,16 +75,26 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.model.WorkspaceRoom
 import com.example.model.WorkspaceStroke
 import com.example.model.WorkspaceTask
@@ -80,8 +103,14 @@ import com.example.ui.components.parseHexColorSafe
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.AquaTeal
 import com.example.ui.theme.CoralRose
-import com.example.ui.theme.ElectricIndigo
 import com.example.ui.theme.EmeraldLive
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
+
+private const val BOARD_BG_HEX = "#0D111D"
 
 private val BOARD_COLORS = listOf(
     "#6366F1",
@@ -91,17 +120,40 @@ private val BOARD_COLORS = listOf(
     "#FFFFFF"
 )
 
+private data class WhiteboardTool(
+    val id: String,
+    val label: String,
+    val icon: ImageVector
+)
+
+private val WHITEBOARD_TOOLS = listOf(
+    WhiteboardTool("PEN", "Pen", Icons.Default.Draw),
+    WhiteboardTool("ERASER", "Eraser", Icons.Default.CleaningServices),
+    WhiteboardTool("LINE", "Line", Icons.Default.HorizontalRule),
+    WhiteboardTool("ARROW", "Arrow", Icons.Default.ArrowOutward),
+    WhiteboardTool("RECT", "Rect", Icons.Default.CropSquare),
+    WhiteboardTool("CIRCLE", "Circle", Icons.Default.RadioButtonUnchecked),
+    WhiteboardTool("TEXT", "Text", Icons.Default.Title)
+)
+
 @Composable
 fun WorkspaceScreen(
     workspace: WorkspaceRoom,
     tasks: List<WorkspaceTask>,
     strokes: List<WorkspaceStroke>,
+    canRedo: Boolean = false,
+    syncStatusText: String = "${workspace.memberUids.size} collaborator(s) • E2EE P2P Sync Live",
     onBack: () -> Unit,
     onSaveNotes: (String) -> Unit,
     onSaveLinks: (String) -> Unit,
     onAddTask: (String, String) -> Unit,
     onToggleTask: (WorkspaceTask) -> Unit,
     onAddStroke: (String, String, Double) -> Unit,
+    onAddToolOp: (toolType: String, encoded: String, hex: String, width: Double, textContent: String) -> Unit = { _, encoded, hex, width, _ ->
+        onAddStroke(encoded, hex, width)
+    },
+    onUndo: () -> Unit = {},
+    onRedo: () -> Unit = {},
     onClearBoard: () -> Unit,
     onSummarizeWithAi: (String) -> Unit
 ) {
@@ -130,11 +182,18 @@ fun WorkspaceScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(workspace.title, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "${workspace.memberUids.size} collaborator(s) • Live Firestore sync",
+                            workspace.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = syncStatusText,
                             style = MaterialTheme.typography.labelSmall,
-                            color = EmeraldLive
+                            color = EmeraldLive,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     TextButton(
@@ -180,7 +239,11 @@ fun WorkspaceScreen(
         when (selectedTab) {
             0 -> WhiteboardTab(
                 strokes = strokes,
-                onAddStroke = onAddStroke,
+                canUndo = strokes.isNotEmpty(),
+                canRedo = canRedo,
+                onAddToolOp = onAddToolOp,
+                onUndo = onUndo,
+                onRedo = onRedo,
                 onClearBoard = onClearBoard
             )
             1 -> NotesAndLinksTab(
@@ -197,50 +260,160 @@ fun WorkspaceScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WhiteboardTab(
     strokes: List<WorkspaceStroke>,
-    onAddStroke: (String, String, Double) -> Unit,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    onAddToolOp: (String, String, String, Double, String) -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
     onClearBoard: () -> Unit
 ) {
+    var selectedTool by remember { mutableStateOf("PEN") }
     var selectedColor by remember { mutableStateOf(BOARD_COLORS.first()) }
     var strokeWidth by remember { mutableFloatStateOf(7f) }
     val activePoints = remember { mutableStateListOf<Offset>() }
+    var pendingTextAnchor by remember { mutableStateOf<Offset?>(null) }
+    var textInputDraft by remember { mutableStateOf("") }
+    val textMeasurer = rememberTextMeasurer()
+
+    if (pendingTextAnchor != null) {
+        val anchor = pendingTextAnchor!!
+        AlertDialog(
+            onDismissRequest = {
+                pendingTextAnchor = null
+                textInputDraft = ""
+            },
+            title = { Text("Add Label to Whiteboard") },
+            text = {
+                OutlinedTextField(
+                    value = textInputDraft,
+                    onValueChange = { textInputDraft = it.take(80) },
+                    placeholder = { Text("Type text label...") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("workspace_text_tool_input")
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (textInputDraft.isNotBlank()) {
+                            val encoded = "${"%.4f".format(anchor.x)},${"%.4f".format(anchor.y)}"
+                            onAddToolOp("TEXT", encoded, selectedColor, strokeWidth.toDouble(), textInputDraft.trim())
+                        }
+                        pendingTextAnchor = null
+                        textInputDraft = ""
+                    },
+                    modifier = Modifier.testTag("workspace_text_tool_confirm")
+                ) {
+                    Text("Place")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    pendingTextAnchor = null
+                    textInputDraft = ""
+                }) { Text("Cancel") }
+            }
+        )
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
+        // Tool Bar: Pen, Eraser, Line, Arrow, Rect, Circle, Text
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            modifier = Modifier.testTag("workspace_tool_row")
         ) {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(BOARD_COLORS) { hex ->
-                    val c = parseHexColorSafe(hex)
-                    Surface(
-                        onClick = { selectedColor = hex },
-                        shape = CircleShape,
-                        color = c,
-                        border = if (selectedColor == hex) {
-                            androidx.compose.foundation.BorderStroke(2.5.dp, AquaTeal)
-                        } else null,
-                        modifier = Modifier.size(48.dp)
-                    ) {}
-                }
-            }
-            IconButton(
-                onClick = onClearBoard,
-                modifier = Modifier.testTag("workspace_clear_board_button")
-            ) {
-                Icon(Icons.Default.DeleteSweep, contentDescription = "Clear whiteboard", tint = CoralRose)
+            items(WHITEBOARD_TOOLS) { tool ->
+                FilterChip(
+                    selected = selectedTool == tool.id,
+                    onClick = { selectedTool = tool.id },
+                    leadingIcon = { Icon(tool.icon, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text(tool.label) },
+                    modifier = Modifier.testTag("workspace_tool_${tool.id.lowercase()}")
+                )
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Color + Undo/Redo/Clear Bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            LazyRow(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                items(BOARD_COLORS) { hex ->
+                    val c = parseHexColorSafe(hex)
+                    IconButton(onClick = {
+                        selectedColor = hex
+                        if (selectedTool == "ERASER") selectedTool = "PEN"
+                    }) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(c)
+                                .then(
+                                    if (selectedColor == hex && selectedTool != "ERASER") {
+                                        Modifier.border(2.5.dp, AquaTeal, CircleShape)
+                                    } else Modifier
+                                )
+                        )
+                    }
+                }
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = onUndo,
+                    enabled = canUndo,
+                    modifier = Modifier.testTag("workspace_undo_button")
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.Undo,
+                        contentDescription = "Undo",
+                        tint = if (canUndo) AquaTeal else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                    )
+                }
+                IconButton(
+                    onClick = onRedo,
+                    enabled = canRedo,
+                    modifier = Modifier.testTag("workspace_redo_button")
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.Redo,
+                        contentDescription = "Redo",
+                        tint = if (canRedo) AquaTeal else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                    )
+                }
+                IconButton(
+                    onClick = onClearBoard,
+                    modifier = Modifier.testTag("workspace_clear_board_button")
+                ) {
+                    Icon(Icons.Default.DeleteSweep, contentDescription = "Clear whiteboard", tint = CoralRose)
+                }
+            }
+        }
+
+        // Stroke thickness chips
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
             listOf(4f to "Fine", 7f to "Medium", 13f to "Bold").forEach { (width, label) ->
                 FilterChip(
                     selected = strokeWidth == width,
@@ -255,91 +428,96 @@ private fun WhiteboardTab(
                 .weight(1f)
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(20.dp))
-                .background(Color(0xFF0D111D))
+                .background(parseHexColorSafe(BOARD_BG_HEX))
                 .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(20.dp))
         ) {
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(selectedColor, strokeWidth) {
-                        detectDragGestures(
-                            onDragStart = { start ->
-                                activePoints.clear()
-                                activePoints.add(
-                                    Offset(
-                                        (start.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f),
-                                        (start.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                    )
+                    .pointerInput(selectedTool, selectedColor, strokeWidth) {
+                        if (selectedTool == "TEXT") {
+                            detectTapGestures { tap ->
+                                pendingTextAnchor = Offset(
+                                    (tap.x / size.width.coerceAtLeast(1)).coerceIn(0.05f, 0.9f),
+                                    (tap.y / size.height.coerceAtLeast(1)).coerceIn(0.05f, 0.92f)
                                 )
-                            },
-                            onDrag = { change, _ ->
-                                change.consume()
-                                val p = change.position
-                                activePoints.add(
-                                    Offset(
+                            }
+                        } else {
+                            detectDragGestures(
+                                onDragStart = { start ->
+                                    activePoints.clear()
+                                    activePoints.add(
+                                        Offset(
+                                            (start.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f),
+                                            (start.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                        )
+                                    )
+                                },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    val p = change.position
+                                    val norm = Offset(
                                         (p.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f),
                                         (p.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
                                     )
-                                )
-                            },
-                            onDragEnd = {
-                                if (activePoints.size >= 2) {
-                                    val encoded = activePoints.joinToString(";") {
-                                        "${"%.4f".format(it.x)},${"%.4f".format(it.y)}"
+                                    if (selectedTool in setOf("LINE", "ARROW", "RECT", "CIRCLE") && activePoints.size >= 2) {
+                                        activePoints[1] = norm
+                                    } else {
+                                        activePoints.add(norm)
                                     }
-                                    onAddStroke(encoded, selectedColor, strokeWidth.toDouble())
+                                },
+                                onDragEnd = {
+                                    if (activePoints.size >= 2) {
+                                        val effectiveColor = if (selectedTool == "ERASER") BOARD_BG_HEX else selectedColor
+                                        val effectiveWidth = if (selectedTool == "ERASER") (strokeWidth * 2.5f) else strokeWidth
+                                        val encoded = if (selectedTool in setOf("LINE", "ARROW", "RECT", "CIRCLE")) {
+                                            val first = activePoints.first()
+                                            val last = activePoints.last()
+                                            "${"%.4f".format(first.x)},${"%.4f".format(first.y)};${"%.4f".format(last.x)},${"%.4f".format(last.y)}"
+                                        } else {
+                                            activePoints.joinToString(";") {
+                                                "${"%.4f".format(it.x)},${"%.4f".format(it.y)}"
+                                            }
+                                        }
+                                        onAddToolOp(selectedTool, encoded, effectiveColor, effectiveWidth.toDouble(), "")
+                                    }
+                                    activePoints.clear()
                                 }
-                                activePoints.clear()
-                            }
-                        )
+                            )
+                        }
                     }
             ) {
-                strokes.forEach { st ->
-                    val pts = st.pointsEncoded.split(";").mapNotNull { token ->
-                        val xy = token.split(",")
-                        if (xy.size == 2) {
-                            val x = xy[0].toFloatOrNull()
-                            val y = xy[1].toFloatOrNull()
-                            if (x != null && y != null) Offset(x * size.width, y * size.height) else null
-                        } else null
-                    }
-                    if (pts.size >= 2) {
-                        val path = Path().apply {
-                            moveTo(pts.first().x, pts.first().y)
-                            pts.drop(1).forEach { lineTo(it.x, it.y) }
-                        }
-                        drawPath(
-                            path = path,
-                            color = parseHexColorSafe(st.colorHex),
-                            style = Stroke(
-                                width = st.strokeWidth.toFloat(),
-                                cap = StrokeCap.Round,
-                                join = StrokeJoin.Round
-                            )
-                        )
-                    }
+                strokes.filter { !it.erased }.forEach { st ->
+                    val pts = parseNormalizedPoints(st.pointsEncoded, size.width, size.height)
+                    val color = if (st.toolType == "ERASER") parseHexColorSafe(BOARD_BG_HEX) else parseHexColorSafe(st.colorHex)
+                    drawWorkspaceOpShape(
+                        toolType = st.toolType,
+                        pts = pts,
+                        color = color,
+                        strokeWidth = st.strokeWidth.toFloat(),
+                        textContent = st.textContent,
+                        textMeasurer = textMeasurer
+                    )
                 }
 
                 if (activePoints.size >= 2) {
-                    val path = Path().apply {
-                        moveTo(activePoints.first().x * size.width, activePoints.first().y * size.height)
-                        activePoints.drop(1).forEach { lineTo(it.x * size.width, it.y * size.height) }
-                    }
-                    drawPath(
-                        path = path,
-                        color = parseHexColorSafe(selectedColor),
-                        style = Stroke(
-                            width = strokeWidth,
-                            cap = StrokeCap.Round,
-                            join = StrokeJoin.Round
-                        )
+                    val previewPts = activePoints.map { Offset(it.x * size.width, it.y * size.height) }
+                    val color = if (selectedTool == "ERASER") parseHexColorSafe(BOARD_BG_HEX) else parseHexColorSafe(selectedColor)
+                    val width = if (selectedTool == "ERASER") strokeWidth * 2.5f else strokeWidth
+                    drawWorkspaceOpShape(
+                        toolType = selectedTool,
+                        pts = previewPts,
+                        color = color,
+                        strokeWidth = width,
+                        textContent = "",
+                        textMeasurer = textMeasurer
                     )
                 }
             }
 
-            if (strokes.isEmpty() && activePoints.isEmpty()) {
+            if (strokes.none { !it.erased } && activePoints.isEmpty()) {
                 Text(
-                    text = "Draw freely — strokes sync to all workspace collaborators in real time",
+                    text = "Draw shapes, arrows, notes, or freehand — synchronized simultaneously via CRDT P2P",
                     style = MaterialTheme.typography.bodySmall,
                     color = Color.White.copy(alpha = 0.5f),
                     modifier = Modifier
@@ -347,6 +525,86 @@ private fun WhiteboardTab(
                         .padding(24.dp)
                 )
             }
+        }
+    }
+}
+
+private fun parseNormalizedPoints(encoded: String, width: Float, height: Float): List<Offset> =
+    encoded.split(";").mapNotNull { token ->
+        val xy = token.split(",")
+        if (xy.size == 2) {
+            val x = xy[0].toFloatOrNull()
+            val y = xy[1].toFloatOrNull()
+            if (x != null && y != null) Offset(x * width, y * height) else null
+        } else null
+    }
+
+private fun DrawScope.drawWorkspaceOpShape(
+    toolType: String,
+    pts: List<Offset>,
+    color: Color,
+    strokeWidth: Float,
+    textContent: String,
+    textMeasurer: TextMeasurer
+) {
+    if (pts.isEmpty()) return
+    when (toolType) {
+        "TEXT" -> {
+            if (textContent.isNotBlank()) {
+                val measured = textMeasurer.measure(
+                    text = textContent,
+                    style = TextStyle(
+                        color = color,
+                        fontSize = (12f + strokeWidth * 0.8f).sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                )
+                drawText(measured, topLeft = pts.first())
+            }
+        }
+        "LINE" -> if (pts.size >= 2) {
+            drawLine(color = color, start = pts.first(), end = pts.last(), strokeWidth = strokeWidth, cap = StrokeCap.Round)
+        }
+        "ARROW" -> if (pts.size >= 2) {
+            val start = pts.first()
+            val end = pts.last()
+            drawLine(color = color, start = start, end = end, strokeWidth = strokeWidth, cap = StrokeCap.Round)
+            val angle = atan2((end.y - start.y).toDouble(), (end.x - start.x).toDouble())
+            val headLen = (18f + strokeWidth).toDouble()
+            val wing1 = Offset(
+                (end.x - headLen * cos(angle - 0.45)).toFloat(),
+                (end.y - headLen * sin(angle - 0.45)).toFloat()
+            )
+            val wing2 = Offset(
+                (end.x - headLen * cos(angle + 0.45)).toFloat(),
+                (end.y - headLen * sin(angle + 0.45)).toFloat()
+            )
+            drawLine(color = color, start = end, end = wing1, strokeWidth = strokeWidth, cap = StrokeCap.Round)
+            drawLine(color = color, start = end, end = wing2, strokeWidth = strokeWidth, cap = StrokeCap.Round)
+        }
+        "RECT" -> if (pts.size >= 2) {
+            val p1 = pts.first()
+            val p2 = pts.last()
+            val topLeft = Offset(minOf(p1.x, p2.x), minOf(p1.y, p2.y))
+            val boxSize = Size(abs(p2.x - p1.x), abs(p2.y - p1.y))
+            drawRect(color = color, topLeft = topLeft, size = boxSize, style = Stroke(width = strokeWidth, join = StrokeJoin.Round))
+        }
+        "CIRCLE" -> if (pts.size >= 2) {
+            val p1 = pts.first()
+            val p2 = pts.last()
+            val radius = hypot((p2.x - p1.x).toDouble(), (p2.y - p1.y).toDouble()).toFloat()
+            drawCircle(color = color, radius = radius, center = p1, style = Stroke(width = strokeWidth))
+        }
+        else -> if (pts.size >= 2) {
+            val path = Path().apply {
+                moveTo(pts.first().x, pts.first().y)
+                pts.drop(1).forEach { lineTo(it.x, it.y) }
+            }
+            drawPath(
+                path = path,
+                color = color,
+                style = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
         }
     }
 }

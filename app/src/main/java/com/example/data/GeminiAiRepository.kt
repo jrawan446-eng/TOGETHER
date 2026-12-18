@@ -236,7 +236,7 @@ class GeminiAiRepository {
     }
 
     private suspend fun callGeminiRestWithUserKey(apiKey: String, prompt: String): String = withContext(Dispatchers.IO) {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=$apiKey"
         val bodyObj = JSONObject().put(
             "contents",
             JSONArray().put(

@@ -254,6 +254,7 @@ private fun AuthenticatedTogetherApp(
     val activeCallAnnotations by mainViewModel.activeCallAnnotations.collectAsStateWithLifecycle()
     val activeWorkspaceTasks by mainViewModel.activeWorkspaceTasks.collectAsStateWithLifecycle()
     val activeWorkspaceStrokes by mainViewModel.activeWorkspaceStrokes.collectAsStateWithLifecycle()
+    val activeWorkspaceCanRedo by mainViewModel.activeWorkspaceCanRedo.collectAsStateWithLifecycle()
     val webRtcState by mainViewModel.webRtcState.collectAsStateWithLifecycle()
     val quotaSummary by mainViewModel.quotaSummary.collectAsStateWithLifecycle()
     val relayConnected by mainViewModel.relayConnected.collectAsStateWithLifecycle()
@@ -857,10 +858,22 @@ private fun AuthenticatedTogetherApp(
 
             // 3. Collaborative Workspace Overlay
             if (activeWorkspace != null) {
+                val syncLabel = buildString {
+                    append("${activeWorkspace.memberUids.size} collaborator(s) • ")
+                    append(
+                        when {
+                            nearbyLanPeers.isNotEmpty() -> "LAN Direct P2P + E2EE Relay"
+                            relayConnected -> "E2EE P2P Relay Connected"
+                            else -> "Offline Local CRDT (Queued)"
+                        }
+                    )
+                }
                 WorkspaceScreen(
                     workspace = activeWorkspace,
                     tasks = activeWorkspaceTasks,
                     strokes = activeWorkspaceStrokes,
+                    canRedo = activeWorkspaceCanRedo,
+                    syncStatusText = syncLabel,
                     onBack = { mainViewModel.openWorkspace(null) },
                     onSaveNotes = { notes -> mainViewModel.saveWorkspaceNotes(activeWorkspace.id, notes) },
                     onSaveLinks = { links -> mainViewModel.saveWorkspaceLinks(activeWorkspace.id, links) },
@@ -869,6 +882,11 @@ private fun AuthenticatedTogetherApp(
                     onAddStroke = { encoded, hex, width ->
                         mainViewModel.addWhiteboardStroke(activeWorkspace, encoded, hex, width)
                     },
+                    onAddToolOp = { toolType, encoded, hex, width, textContent ->
+                        mainViewModel.addWorkspaceOperation(activeWorkspace, toolType, encoded, hex, width, textContent)
+                    },
+                    onUndo = { mainViewModel.undoWorkspace(activeWorkspace.id) },
+                    onRedo = { mainViewModel.redoWorkspace(activeWorkspace.id) },
                     onClearBoard = {
                         mainViewModel.clearWhiteboard(activeWorkspace.id, activeWorkspaceStrokes)
                     },
@@ -1048,6 +1066,9 @@ private fun AuthenticatedTogetherApp(
                     onSwitchCamera = { mainViewModel.switchCallCamera() },
                     onSetMicMuted = { muted -> mainViewModel.setCallMicMuted(muted) },
                     onSetVideoEnabled = { enabled -> mainViewModel.setCallVideoEnabled(enabled) },
+                    onEnsureMedia = { audioGranted, videoGranted ->
+                        mainViewModel.ensureCallMediaPermissions(audioGranted, videoGranted)
+                    },
                     onMinimize = { mainViewModel.setCallMinimized(true) },
                     onEndCall = { duration -> mainViewModel.endActiveCall(activeCall!!, duration) },
                     onUpdateScreenShare = { mine, dual ->

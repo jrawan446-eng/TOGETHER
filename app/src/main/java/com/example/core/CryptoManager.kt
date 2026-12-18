@@ -94,6 +94,16 @@ object CryptoManager {
         }
     }
 
+    fun deriveSharedAesKey(sharedKeyHex: String): SecretKeySpec? {
+        if (sharedKeyHex.length < 64) return null
+        return try {
+            val keyBytes = sharedKeyHex.take(64).chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+            SecretKeySpec(keyBytes, "AES")
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun encryptWithKey(plaintext: String, key: SecretKeySpec): String {
         val iv = ByteArray(IV_LENGTH_BYTES).also { SecureRandom().nextBytes(it) }
         val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
@@ -102,10 +112,48 @@ object CryptoManager {
         return "TG1:" + Base64.encodeToString(iv + encryptedBytes, Base64.NO_WRAP)
     }
 
+    fun encryptEcdhEnvelope(plaintext: String, sharedKeyHex: String, senderPublicKeyBase64: String): String? {
+        val key = deriveSharedAesKey(sharedKeyHex) ?: return null
+        if (senderPublicKeyBase64.isBlank()) return null
+        return try {
+            val iv = ByteArray(IV_LENGTH_BYTES).also { SecureRandom().nextBytes(it) }
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS_CONST, iv))
+            val encryptedBytes = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+            "TG2:$senderPublicKeyBase64:" + Base64.encodeToString(iv + encryptedBytes, Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun decryptWithKey(payload: String, key: SecretKeySpec): String? {
         if (!payload.startsWith("TG1:")) return null
         return try {
             val combined = Base64.decode(payload.removePrefix("TG1:"), Base64.NO_WRAP)
+            if (combined.size <= IV_LENGTH_BYTES) return null
+            val iv = combined.copyOfRange(0, IV_LENGTH_BYTES)
+            val cipherText = combined.copyOfRange(IV_LENGTH_BYTES, combined.size)
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS_CONST, iv))
+            String(cipher.doFinal(cipherText), Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun extractTg2SenderPublicKey(payload: String): String? {
+        if (!payload.startsWith("TG2:")) return null
+        val parts = payload.split(":", limit = 3)
+        return if (parts.size == 3 && parts[1].isNotBlank()) parts[1] else null
+    }
+
+    fun decryptTg2Envelope(payload: String, sharedKeyHex: String): String? {
+        if (!payload.startsWith("TG2:")) return null
+        val parts = payload.split(":", limit = 3)
+        if (parts.size != 3) return null
+        val key = deriveSharedAesKey(sharedKeyHex) ?: return null
+        return try {
+            val combined = Base64.decode(parts[2], Base64.NO_WRAP)
             if (combined.size <= IV_LENGTH_BYTES) return null
             val iv = combined.copyOfRange(0, IV_LENGTH_BYTES)
             val cipherText = combined.copyOfRange(IV_LENGTH_BYTES, combined.size)

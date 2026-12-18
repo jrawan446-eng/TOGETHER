@@ -8,6 +8,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -69,6 +71,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.core.KeystoreCryptoManager
@@ -96,6 +99,7 @@ enum class SettingsSection(val title: String, val icon: ImageVector) {
     HELP("Help & About", Icons.AutoMirrored.Filled.Help)
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsHubScreen(
     initialSection: SettingsSection,
@@ -308,7 +312,10 @@ fun SettingsHubScreen(
                             if (settings.aiEnabled) {
                                 Spacer(modifier = Modifier.height(10.dp))
                                 Text("Select AI Provider:", style = MaterialTheme.typography.labelMedium)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
                                     FilterChip(
                                         selected = settings.aiProvider == "FIREBASE_AI_LOGIC",
                                         onClick = { onUpdateSettings { it.copy(aiProvider = "FIREBASE_AI_LOGIC") } },
@@ -354,7 +361,10 @@ fun SettingsHubScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Spacer(modifier = Modifier.height(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
                                 FilterChip(
                                     selected = settings.signalingMode == "FREE_NTFY_AND_LAN",
                                     onClick = { onUpdateSettings { it.copy(signalingMode = "FREE_NTFY_AND_LAN") } },
@@ -492,7 +502,10 @@ fun SettingsHubScreen(
                                 Text("Visibility & Read Receipts", style = MaterialTheme.typography.titleMedium)
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text("Last Seen & Online Status", style = MaterialTheme.typography.labelMedium)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
                                     listOf("EVERYONE", "CONTACTS", "NOBODY").forEach { mode ->
                                         FilterChip(
                                             selected = cur.lastSeenVisibility == mode,
@@ -503,7 +516,10 @@ fun SettingsHubScreen(
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text("Who Can Message Directly", style = MaterialTheme.typography.labelMedium)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
                                     listOf("EVERYONE", "CONTACTS").forEach { mode ->
                                         FilterChip(
                                             selected = cur.whoCanMessage == mode,
@@ -559,7 +575,13 @@ fun SettingsHubScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(uid, style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            text = uid,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
                                         TextButton(onClick = { onUnblockUser(uid) }) { Text("Unblock") }
                                     }
                                 }
@@ -690,7 +712,10 @@ fun SettingsHubScreen(
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text("Chat Wallpaper Preset", style = MaterialTheme.typography.labelMedium)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
                                     listOf("OBSIDIAN", "INDIGO_MIST", "AURORA_TEAL").forEach { preset ->
                                         FilterChip(
                                             selected = settings.wallpaperPreset == preset,
@@ -701,7 +726,10 @@ fun SettingsHubScreen(
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text("Message Font Density", style = MaterialTheme.typography.labelMedium)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
                                     listOf("COMPACT", "STANDARD", "LARGE").forEach { scale ->
                                         FilterChip(
                                             selected = settings.fontScaleMode == scale,

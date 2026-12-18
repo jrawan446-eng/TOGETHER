@@ -3,6 +3,8 @@ package com.example.ui.screens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.GroupAdd
@@ -59,6 +62,7 @@ import com.example.ui.theme.ElectricIndigo
 import java.text.SimpleDateFormat
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatsTabScreen(
     chatsState: UiState<List<ChatThread>>,
@@ -101,7 +105,7 @@ fun ChatsTabScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Chats",
                         style = MaterialTheme.typography.headlineLarge
@@ -109,7 +113,9 @@ fun ChatsTabScreen(
                     Text(
                         text = "End-to-end encrypted rooms & shared live presence",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 IconButton(
@@ -138,7 +144,10 @@ fun ChatsTabScreen(
             )
 
             Spacer(modifier = Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 FilterChip(
                     selected = filterMode == "ALL",
                     onClick = { filterMode = "ALL" },
@@ -283,14 +292,14 @@ fun ChatsTabScreen(
         }
 
         FloatingActionButton(
-            onClick = { showNewGroupDialog = true },
+            onClick = onNavigateToContacts,
             containerColor = ElectricIndigo,
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(20.dp)
+                .padding(16.dp)
                 .testTag("new_chat_fab")
         ) {
-            Icon(Icons.Default.GroupAdd, contentDescription = "New group or chat")
+            Icon(Icons.Default.AddComment, contentDescription = "Start new chat")
         }
     }
 }

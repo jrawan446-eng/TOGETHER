@@ -9,6 +9,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -81,6 +83,7 @@ import com.example.ui.theme.ElectricIndigo
 import com.example.ui.theme.ObsidianDeep
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AuthScreen(
     authRepository: AuthRepository,
@@ -221,7 +224,10 @@ fun AuthScreen(
                         style = MaterialTheme.typography.labelMedium,
                         color = AquaTeal
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         FilterChip(
                             selected = authMode == TogetherAuthMode.TESTING,
                             onClick = { authMode = TogetherAuthMode.TESTING },
@@ -349,7 +355,10 @@ fun AuthScreen(
                         .testTag("auth_bio_input")
                 )
             } else {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     FilterChip(
                         selected = !loginWithPhone,
                         onClick = { loginWithPhone = false },

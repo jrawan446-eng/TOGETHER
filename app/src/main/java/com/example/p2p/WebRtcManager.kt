@@ -6,9 +6,12 @@ import android.media.projection.MediaProjection
 import android.util.Base64
 import android.util.Log
 import com.example.core.CryptoManager
+import com.example.core.KeystoreCryptoManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,6 +31,7 @@ import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpReceiver
+import org.webrtc.RtpSender
 import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
@@ -51,7 +55,9 @@ data class WebRtcSessionState(
     val dataChannelOpen: Boolean = false,
     val transportMode: String = "Direct P2P", // LAN Direct, Direct P2P, TURN Relay
     val remoteVideoTrack: VideoTrack? = null,
+    val remoteScreenTrack: VideoTrack? = null,
     val localVideoTrack: VideoTrack? = null,
+    val localScreenTrack: VideoTrack? = null,
     val isFrontCamera: Boolean = true,
     val screenSharingActive: Boolean = false,
     val lastTransferProgress: Map<String, Float> = emptyMap()
@@ -66,8 +72,9 @@ data class TurnConfig(
 
 /**
  * Genuine native Android WebRTC manager (`io.getstream:stream-webrtc-android`):
- * - Real PeerConnection + DataChannel (`together_data`) for E2EE chat, ACKs, and chunked file transfer
- * - Real AudioTrack & Camera2 VideoTrack + ScreenCapturerAndroid (`MediaProjection`)
+ * - Real PeerConnection + DataChannel (`together_data`) for E2EE chat, ACKs, and chunked file/voice transfer
+ * - Separate Camera2 capture pipeline and ScreenCapturerAndroid pipeline so stopping screen share restores camera cleanly
+ * - Automatic ICE restart on FAILED/DISCONNECTED or network switches
  * - Direct STUN ICE by default; zero automatic TURN usage unless user explicitly supplies TURN credentials
  */
 class WebRtcManager(
@@ -95,11 +102,19 @@ class WebRtcManager(
     private var dataChannel: DataChannel? = null
     private var audioSource: AudioSource? = null
     private var localAudioTrack: AudioTrack? = null
+    private var audioSender: RtpSender? = null
+
     private var videoSource: VideoSource? = null
     private var localVideoTrack: VideoTrack? = null
+    private var cameraSender: RtpSender? = null
     private var videoCapturer: VideoCapturer? = null
-    private var screenCapturer: ScreenCapturerAndroid? = null
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
+
+    private var screenSource: VideoSource? = null
+    private var localScreenTrack: VideoTrack? = null
+    private var screenSender: RtpSender? = null
+    private var screenCapturer: ScreenCapturerAndroid? = null
+    private var screenSurfaceTextureHelper: SurfaceTextureHelper? = null
 
     private var myUid: String = ""
     private var myName: String = ""
@@ -107,6 +122,9 @@ class WebRtcManager(
     private var turnConfig = TurnConfig()
     private val pendingIceCandidates = Collections.synchronizedList(mutableListOf<IceCandidate>())
     private var remoteDescriptionSet = false
+    private var lastCameraEnabled = true
+    private var lastIceRestartMs = 0L
+    private var disconnectRestartJob: Job? = null
 
     private val cancelledTransfers = Collections.synchronizedSet(mutableSetOf<String>())
     private val incomingChunks = ConcurrentHashMap<String, IncomingChunkAssembler>()
@@ -167,6 +185,7 @@ class WebRtcManager(
         return list
     }
 
+    @Synchronized
     fun startPeerSession(
         peerUid: String,
         enableAudio: Boolean,
@@ -174,13 +193,34 @@ class WebRtcManager(
         isInitiator: Boolean,
         peerLanIp: String = ""
     ) {
+        lastCameraEnabled = enableVideo
+        val existingPc = peerConnection
+        val pcf = ensureFactory()
+
+        // Preserve existing healthy PeerConnection for same peer so we don't wipe incoming offer/ICE on Accept
+        if (existingPc != null && activePeerUid == peerUid &&
+            existingPc.connectionState() != PeerConnection.PeerConnectionState.CLOSED &&
+            existingPc.connectionState() != PeerConnection.PeerConnectionState.FAILED
+        ) {
+            var addedMedia = false
+            if (enableAudio && localAudioTrack == null) {
+                attachLocalAudioTrack(existingPc, pcf)
+                addedMedia = true
+            }
+            if (enableVideo && localVideoTrack == null) {
+                attachLocalCameraTrack(existingPc, pcf, front = _state.value.isFrontCamera)
+                addedMedia = true
+            }
+            if (addedMedia && existingPc.signalingState() == PeerConnection.SignalingState.STABLE) {
+                createAndSendOffer(existingPc, peerUid, iceRestart = false)
+            }
+            return
+        }
+
         activePeerUid = peerUid
         remoteDescriptionSet = false
         pendingIceCandidates.clear()
-
-        val pcf = ensureFactory()
-        peerConnection?.close()
-        peerConnection = null
+        closePeerConnectionOnly()
 
         val rtcConfig = PeerConnection.RTCConfiguration(buildIceServers()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
@@ -204,9 +244,24 @@ class WebRtcManager(
             override fun onIceConnectionChange(iceState: PeerConnection.IceConnectionState?) {
                 val mapped = when (iceState) {
                     PeerConnection.IceConnectionState.CONNECTED,
-                    PeerConnection.IceConnectionState.COMPLETED -> "CONNECTED"
-                    PeerConnection.IceConnectionState.FAILED -> "FAILED"
-                    PeerConnection.IceConnectionState.DISCONNECTED,
+                    PeerConnection.IceConnectionState.COMPLETED -> {
+                        disconnectRestartJob?.cancel()
+                        "CONNECTED"
+                    }
+                    PeerConnection.IceConnectionState.FAILED -> {
+                        scope.launch { restartIceIfActive() }
+                        "FAILED"
+                    }
+                    PeerConnection.IceConnectionState.DISCONNECTED -> {
+                        disconnectRestartJob?.cancel()
+                        disconnectRestartJob = scope.launch {
+                            delay(2_800L)
+                            if (_state.value.connectionState == "DISCONNECTED") {
+                                restartIceIfActive()
+                            }
+                        }
+                        "DISCONNECTED"
+                    }
                     PeerConnection.IceConnectionState.CLOSED -> "DISCONNECTED"
                     else -> "CONNECTING"
                 }
@@ -221,6 +276,7 @@ class WebRtcManager(
                 if (candidate.sdp.contains(" typ relay ")) {
                     _state.value = _state.value.copy(transportMode = "TURN Relay")
                 }
+                val peerTarget = activePeerUid
                 scope.launch {
                     val payload = JSONObject()
                         .put("sdpMid", candidate.sdpMid)
@@ -228,13 +284,13 @@ class WebRtcManager(
                         .put("candidate", candidate.sdp)
                         .toString()
                     onSendSignalingEnvelope(
-                        activePeerUid,
+                        peerTarget,
                         P2pEnvelope(
                             packetId = "ice_${UUID.randomUUID()}",
                             type = P2pPacketTypes.RTC_ICE,
                             senderUid = myUid,
                             senderName = myName,
-                            targetUid = activePeerUid,
+                            targetUid = peerTarget,
                             payloadJson = payload
                         )
                     )
@@ -242,15 +298,18 @@ class WebRtcManager(
             }
 
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+
             override fun onAddStream(stream: MediaStream?) {
-                val track = stream?.videoTracks?.firstOrNull()
-                if (track != null) {
-                    _state.value = _state.value.copy(remoteVideoTrack = track)
-                }
+                val track = stream?.videoTracks?.firstOrNull() ?: return
+                assignRemoteVideoTrack(track, stream.id.orEmpty())
             }
 
             override fun onRemoveStream(stream: MediaStream?) {
-                _state.value = _state.value.copy(remoteVideoTrack = null)
+                if (stream?.id?.contains("SCREEN", ignoreCase = true) == true) {
+                    _state.value = _state.value.copy(remoteScreenTrack = null)
+                } else {
+                    _state.value = _state.value.copy(remoteVideoTrack = null)
+                }
             }
 
             override fun onDataChannel(dc: DataChannel?) {
@@ -262,7 +321,8 @@ class WebRtcManager(
             override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
                 val track = receiver?.track()
                 if (track is VideoTrack) {
-                    _state.value = _state.value.copy(remoteVideoTrack = track)
+                    val streamId = mediaStreams?.firstOrNull()?.id.orEmpty()
+                    assignRemoteVideoTrack(track, streamId)
                 }
             }
         }) ?: return
@@ -276,12 +336,56 @@ class WebRtcManager(
             val dcInit = DataChannel.Init().apply { ordered = true }
             val dc = pc.createDataChannel("together_data", dcInit)
             attachDataChannel(dc)
-            createAndSendOffer(pc, peerUid)
+            createAndSendOffer(pc, peerUid, iceRestart = false)
+        }
+    }
+
+    private fun assignRemoteVideoTrack(track: VideoTrack, streamId: String) {
+        val currentCam = _state.value.remoteVideoTrack
+        if (streamId.contains("SCREEN", ignoreCase = true) ||
+            (currentCam != null && currentCam.id() != track.id())
+        ) {
+            _state.value = _state.value.copy(remoteScreenTrack = track)
+        } else {
+            _state.value = _state.value.copy(remoteVideoTrack = track)
+        }
+    }
+
+    fun ensureLocalMediaAfterPermission(enableAudio: Boolean, enableVideo: Boolean) {
+        val pc = peerConnection ?: return
+        val pcf = ensureFactory()
+        var changed = false
+        if (enableAudio && localAudioTrack == null) {
+            attachLocalAudioTrack(pc, pcf)
+            changed = true
+        }
+        if (enableVideo && localVideoTrack == null) {
+            lastCameraEnabled = true
+            attachLocalCameraTrack(pc, pcf, front = _state.value.isFrontCamera)
+            changed = true
+        }
+        if (changed && activePeerUid.isNotBlank() && pc.signalingState() == PeerConnection.SignalingState.STABLE) {
+            createAndSendOffer(pc, activePeerUid, iceRestart = false)
+        }
+    }
+
+    fun restartIceIfActive() {
+        val pc = peerConnection ?: return
+        val target = activePeerUid.ifBlank { return }
+        val now = System.currentTimeMillis()
+        if (now - lastIceRestartMs < 6_000L) return
+        lastIceRestartMs = now
+        try {
+            pc.restartIce()
+            createAndSendOffer(pc, target, iceRestart = true)
+        } catch (e: Exception) {
+            Log.w(TAG, "ICE restart skipped: ${e.message}")
         }
     }
 
     private fun attachDataChannel(dc: DataChannel) {
         dataChannel = dc
+        _state.value = _state.value.copy(dataChannelOpen = dc.state() == DataChannel.State.OPEN)
         dc.registerObserver(object : DataChannel.Observer {
             override fun onBufferedAmountChange(previousAmount: Long) {}
             override fun onStateChange() {
@@ -309,7 +413,7 @@ class WebRtcManager(
         }
     }
 
-    private suspend fun handleIncomingMediaChunk(env: P2pEnvelope) {
+    suspend fun handleIncomingMediaChunk(env: P2pEnvelope) {
         try {
             val obj = JSONObject(env.payloadJson)
             val messageId = obj.getString("messageId")
@@ -344,12 +448,16 @@ class WebRtcManager(
                 val outStream = ByteArrayOutputStream()
                 assembler.parts.forEach { part -> if (part != null) outStream.write(part) }
                 val allBytes = outStream.toByteArray()
-                val mediaDir = File(appContext.filesDir, "media").apply { mkdirs() }
+                val baseDir = if (mediaType == "VOICE") {
+                    File(appContext.filesDir, "media/voice")
+                } else {
+                    File(appContext.filesDir, "media")
+                }.apply { mkdirs() }
                 val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-                val destFile = File(mediaDir, "${messageId}_$safeName")
+                val destFile = File(baseDir, "${messageId}_$safeName")
                 destFile.writeBytes(allBytes)
                 val actualSha = CryptoManager.sha256Hex(allBytes.decodeToString())
-                val fileSha = com.example.core.KeystoreCryptoManager.sha256File(destFile)
+                val fileSha = KeystoreCryptoManager.sha256File(destFile)
                 if (expectedSha.isBlank() || expectedSha == fileSha || expectedSha == actualSha) {
                     onBinaryFileReceived(env.senderUid, env.chatId, messageId, fileName, mediaType, destFile, fileSha)
                 } else {
@@ -384,9 +492,14 @@ class WebRtcManager(
         if (!file.exists()) return
         cancelledTransfers.remove(messageId)
         scope.launch {
+            // Wait up to 4.5s for freshly created DataChannel to become OPEN
+            for (attempt in 0 until 45) {
+                if (activePeerUid == peerUid && dataChannel?.state() == DataChannel.State.OPEN) break
+                delay(100L)
+            }
             val bytes = file.readBytes()
-            val sha256 = com.example.core.KeystoreCryptoManager.sha256File(file)
-            val chunkSize = 12 * 1024 // 12 KB chunks for reliable DataChannel delivery
+            val sha256 = KeystoreCryptoManager.sha256File(file)
+            val chunkSize = 12 * 1024 // 12 KB raw chunks (~16 KB base64) safe for DataChannel, LAN & relay
             val totalChunks = ((bytes.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
             for (idx in 0 until totalChunks) {
                 if (messageId in cancelledTransfers) {
@@ -415,9 +528,9 @@ class WebRtcManager(
                     payloadJson = payload
                 )
                 val sentDirect = sendOverDataChannel(peerUid, env)
-                if (!sentDirect && totalChunks <= 6) {
-                    // Fallback over encrypted relay only for small voice notes / thumbnails
+                if (!sentDirect) {
                     onSendSignalingEnvelope(peerUid, env)
+                    if (totalChunks > 1) delay(45L)
                 }
                 _state.value = _state.value.copy(
                     lastTransferProgress = _state.value.lastTransferProgress + (messageId to ((idx + 1).toFloat() / totalChunks.toFloat()))
@@ -431,6 +544,7 @@ class WebRtcManager(
     }
 
     private fun attachLocalAudioTrack(pc: PeerConnection, pcf: PeerConnectionFactory) {
+        if (localAudioTrack != null) return
         try {
             val constraints = MediaConstraints()
             val src = pcf.createAudioSource(constraints)
@@ -438,13 +552,14 @@ class WebRtcManager(
             track.setEnabled(true)
             audioSource = src
             localAudioTrack = track
-            pc.addTrack(track, listOf("TOGETHER_STREAM"))
+            audioSender = pc.addTrack(track, listOf("TOGETHER_STREAM"))
         } catch (e: Exception) {
             Log.w(TAG, "Audio track init skipped: ${e.message}")
         }
     }
 
     private fun attachLocalCameraTrack(pc: PeerConnection, pcf: PeerConnectionFactory, front: Boolean) {
+        if (localVideoTrack != null) return
         try {
             val enumerator = Camera2Enumerator(appContext)
             val deviceName = enumerator.deviceNames.firstOrNull {
@@ -462,7 +577,7 @@ class WebRtcManager(
             track.setEnabled(true)
             localVideoTrack = track
             _state.value = _state.value.copy(localVideoTrack = track, isFrontCamera = front)
-            pc.addTrack(track, listOf("TOGETHER_STREAM"))
+            cameraSender = pc.addTrack(track, listOf("TOGETHER_STREAM"))
         } catch (e: Exception) {
             Log.w(TAG, "Camera capture unavailable: ${e.message}")
         }
@@ -483,29 +598,29 @@ class WebRtcManager(
         val pc = peerConnection ?: return
         val pcf = ensureFactory()
         try {
-            stopVideoCapturers()
+            stopScreenCapturerOnly()
             val capturer = ScreenCapturerAndroid(
                 mediaProjectionIntent,
                 object : MediaProjection.Callback() {
                     override fun onStop() {
-                        _state.value = _state.value.copy(screenSharingActive = false)
+                        scope.launch { stopScreenShareTrack() }
                     }
                 }
             )
             screenCapturer = capturer
             val helper = SurfaceTextureHelper.create("TogetherScreenCapture", eglBase.eglBaseContext)
-            surfaceTextureHelper = helper
+            screenSurfaceTextureHelper = helper
             val src = pcf.createVideoSource(true)
-            videoSource = src
+            screenSource = src
             capturer.initialize(helper, appContext, src.capturerObserver)
             capturer.startCapture(720, 1280, 15)
             val track = pcf.createVideoTrack("TOGETHER_SCREEN", src)
             track.setEnabled(true)
-            localVideoTrack = track
-            pc.addTrack(track, listOf("TOGETHER_SCREEN_STREAM"))
-            _state.value = _state.value.copy(localVideoTrack = track, screenSharingActive = true)
+            localScreenTrack = track
+            screenSender = pc.addTrack(track, listOf("TOGETHER_SCREEN_STREAM"))
+            _state.value = _state.value.copy(localScreenTrack = track, screenSharingActive = true)
             if (activePeerUid.isNotBlank()) {
-                createAndSendOffer(pc, activePeerUid)
+                createAndSendOffer(pc, activePeerUid, iceRestart = false)
             }
         } catch (e: Exception) {
             Log.w(TAG, "WebRTC ScreenCapturer error: ${e.message}")
@@ -513,19 +628,46 @@ class WebRtcManager(
     }
 
     fun stopScreenShareTrack() {
+        val pc = peerConnection
+        stopScreenCapturerOnly()
         try {
-            screenCapturer?.stopCapture()
-            screenCapturer?.dispose()
-            screenCapturer = null
+            screenSender?.let { sender -> pc?.removeTrack(sender) }
         } catch (_: Exception) {
         }
-        _state.value = _state.value.copy(screenSharingActive = false)
+        screenSender = null
+        try {
+            localScreenTrack?.dispose()
+            screenSource?.dispose()
+        } catch (_: Exception) {
+        }
+        localScreenTrack = null
+        screenSource = null
+
+        // Ensure camera track stays live when returning from screen share
+        if (lastCameraEnabled && pc != null) {
+            if (localVideoTrack == null) {
+                attachLocalCameraTrack(pc, ensureFactory(), front = _state.value.isFrontCamera)
+            } else {
+                localVideoTrack?.setEnabled(true)
+            }
+        }
+        _state.value = _state.value.copy(
+            localScreenTrack = null,
+            localVideoTrack = localVideoTrack,
+            screenSharingActive = false
+        )
+        if (pc != null && activePeerUid.isNotBlank() && pc.signalingState() == PeerConnection.SignalingState.STABLE) {
+            createAndSendOffer(pc, activePeerUid, iceRestart = false)
+        }
     }
 
-    private fun createAndSendOffer(pc: PeerConnection, peerUid: String) {
+    private fun createAndSendOffer(pc: PeerConnection, peerUid: String, iceRestart: Boolean) {
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
+            if (iceRestart) {
+                mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
+            }
         }
         pc.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(sdp: SessionDescription?) {
@@ -552,13 +694,18 @@ class WebRtcManager(
     fun handleIncomingOffer(senderUid: String, sdpText: String, enableAudio: Boolean, enableVideo: Boolean) {
         if (peerConnection == null || activePeerUid != senderUid) {
             startPeerSession(senderUid, enableAudio, enableVideo, isInitiator = false)
+        } else {
+            ensureLocalMediaAfterPermission(enableAudio, enableVideo)
         }
         val pc = peerConnection ?: return
         pc.setRemoteDescription(object : SimpleSdpObserver() {
             override fun onSetSuccess() {
                 remoteDescriptionSet = true
                 flushPendingIce(pc)
-                val constraints = MediaConstraints()
+                val constraints = MediaConstraints().apply {
+                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
+                }
                 pc.createAnswer(object : SimpleSdpObserver() {
                     override fun onCreateSuccess(answer: SessionDescription?) {
                         if (answer == null) return
@@ -623,10 +770,18 @@ class WebRtcManager(
     }
 
     fun setVideoEnabled(enabled: Boolean) {
+        lastCameraEnabled = enabled
         localVideoTrack?.setEnabled(enabled)
+        if (enabled && localVideoTrack == null) {
+            val pc = peerConnection ?: return
+            attachLocalCameraTrack(pc, ensureFactory(), front = _state.value.isFrontCamera)
+            if (activePeerUid.isNotBlank() && pc.signalingState() == PeerConnection.SignalingState.STABLE) {
+                createAndSendOffer(pc, activePeerUid, iceRestart = false)
+            }
+        }
     }
 
-    private fun stopVideoCapturers() {
+    private fun stopCameraCapturerOnly() {
         try {
             videoCapturer?.stopCapture()
             videoCapturer?.dispose()
@@ -634,20 +789,29 @@ class WebRtcManager(
         }
         videoCapturer = null
         try {
-            screenCapturer?.stopCapture()
-            screenCapturer?.dispose()
-        } catch (_: Exception) {
-        }
-        screenCapturer = null
-        try {
             surfaceTextureHelper?.dispose()
         } catch (_: Exception) {
         }
         surfaceTextureHelper = null
     }
 
-    fun closeSession() {
-        stopVideoCapturers()
+    private fun stopScreenCapturerOnly() {
+        try {
+            screenCapturer?.stopCapture()
+            screenCapturer?.dispose()
+        } catch (_: Exception) {
+        }
+        screenCapturer = null
+        try {
+            screenSurfaceTextureHelper?.dispose()
+        } catch (_: Exception) {
+        }
+        screenSurfaceTextureHelper = null
+    }
+
+    private fun closePeerConnectionOnly() {
+        stopCameraCapturerOnly()
+        stopScreenCapturerOnly()
         try {
             dataChannel?.close()
             dataChannel?.dispose()
@@ -655,6 +819,9 @@ class WebRtcManager(
             peerConnection?.close()
             peerConnection?.dispose()
             peerConnection = null
+            audioSender = null
+            cameraSender = null
+            screenSender = null
             localAudioTrack?.dispose()
             localAudioTrack = null
             audioSource?.dispose()
@@ -663,8 +830,18 @@ class WebRtcManager(
             localVideoTrack = null
             videoSource?.dispose()
             videoSource = null
+            localScreenTrack?.dispose()
+            localScreenTrack = null
+            screenSource?.dispose()
+            screenSource = null
         } catch (_: Exception) {
         }
+    }
+
+    fun closeSession() {
+        disconnectRestartJob?.cancel()
+        disconnectRestartJob = null
+        closePeerConnectionOnly()
         activePeerUid = ""
         _state.value = WebRtcSessionState()
     }

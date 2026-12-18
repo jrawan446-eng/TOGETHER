@@ -7,24 +7,29 @@ import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -38,6 +43,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.FlashlightOff
+import androidx.compose.material.icons.filled.FlashlightOn
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
@@ -55,6 +63,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,13 +71,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -78,6 +90,7 @@ import com.example.p2p.PeerIdentityCard
 import com.example.ui.components.GlassCard
 import com.example.ui.components.PresenceAvatar
 import com.example.ui.theme.AquaTeal
+import com.example.ui.theme.CoralRose
 import com.example.ui.theme.ElectricIndigo
 import com.example.ui.theme.EmeraldLive
 import com.google.mlkit.vision.barcode.BarcodeScanning
@@ -100,6 +113,8 @@ fun QrDiscoveryScreen(
     var scannedCard by remember { mutableStateOf<PeerIdentityCard?>(null) }
     var manualUriInput by remember { mutableStateOf("") }
     var scanFeedback by remember { mutableStateOf<String?>(null) }
+    var isErrorFeedback by remember { mutableStateOf(false) }
+    var torchEnabled by remember { mutableStateOf(false) }
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -112,7 +127,45 @@ fun QrDiscoveryScreen(
     ) { granted ->
         hasCameraPermission = granted
         if (!granted) {
-            scanFeedback = "Camera permission is needed to scan QR codes. You can also paste a peer link below."
+            isErrorFeedback = true
+            scanFeedback = "Camera permission is needed for live scanning. You can scan from gallery or paste a peer link below."
+        }
+    }
+
+    val galleryQrLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        try {
+            val image = InputImage.fromFilePath(context, uri)
+            val scanner = BarcodeScanning.getClient()
+            scanner.process(image)
+                .addOnSuccessListener { barcodes ->
+                    val raw = barcodes.firstOrNull()?.rawValue.orEmpty()
+                    val parsed = if (raw.isNotBlank()) PeerIdentityCard.fromQrString(raw) else null
+                    if (parsed != null) {
+                        scannedCard = parsed
+                        isErrorFeedback = false
+                        scanFeedback = "Verified peer identity from image: @${parsed.username}"
+                    } else {
+                        isErrorFeedback = true
+                        scanFeedback = if (raw.isBlank()) {
+                            "No QR code found in the selected image."
+                        } else {
+                            "Selected QR code is not a TOGETHER peer card."
+                        }
+                    }
+                }
+                .addOnFailureListener {
+                    isErrorFeedback = true
+                    scanFeedback = "Could not decode QR from that image."
+                }
+                .addOnCompleteListener {
+                    scanner.close()
+                }
+        } catch (_: Exception) {
+            isErrorFeedback = true
+            scanFeedback = "Failed to open selected image."
         }
     }
 
@@ -147,12 +200,15 @@ fun QrDiscoveryScreen(
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 SegmentedButton(
                     selected = !showScanner,
-                    onClick = { showScanner = false },
+                    onClick = {
+                        showScanner = false
+                        torchEnabled = false
+                    },
                     shape = SegmentedButtonDefaults.itemShape(0, 2),
                     icon = { Icon(Icons.Default.QrCode2, contentDescription = null) },
                     modifier = Modifier.testTag("qr_tab_my_code")
                 ) {
-                    Text("My QR Code")
+                    Text("My QR Code", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 SegmentedButton(
                     selected = showScanner,
@@ -166,7 +222,7 @@ fun QrDiscoveryScreen(
                     icon = { Icon(Icons.Default.QrCodeScanner, contentDescription = null) },
                     modifier = Modifier.testTag("qr_tab_scanner")
                 ) {
-                    Text("Scan Peer QR")
+                    Text("Scan Peer QR", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
 
@@ -227,13 +283,17 @@ fun QrDiscoveryScreen(
                                 OutlinedButton(
                                     onClick = {
                                         clipboard.setText(AnnotatedString(qrUri))
+                                        isErrorFeedback = false
                                         scanFeedback = "Copied your TOGETHER identity link to clipboard."
                                     },
-                                    modifier = Modifier.weight(1f)
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
                                 ) {
                                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Copy Link")
+                                    Text("Copy Link", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 Button(
                                     onClick = {
@@ -243,53 +303,132 @@ fun QrDiscoveryScreen(
                                         }
                                         context.startActivity(Intent.createChooser(intent, "Share TOGETHER Identity"))
                                     },
-                                    modifier = Modifier.weight(1f)
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
                                 ) {
                                     Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Share")
+                                    Text("Share", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
                     }
                 }
             } else {
-                if (hasCameraPermission) {
-                    GlassCard(accentBorder = AquaTeal) {
-                        Text("Point camera at a friend's TOGETHER QR code", style = MaterialTheme.typography.titleSmall)
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(260.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(Color.Black)
-                        ) {
-                            QrCameraScannerView(
-                                onQrDetected = { raw ->
-                                    val parsed = PeerIdentityCard.fromQrString(raw)
-                                    if (parsed != null) {
-                                        scannedCard = parsed
-                                        scanFeedback = "Verified peer identity: @${parsed.username}"
-                                    } else {
-                                        scanFeedback = "Scanned QR is not a TOGETHER peer card."
+                GlassCard(accentBorder = AquaTeal) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Scan Friend's QR Code",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Align a TOGETHER QR code inside the frame or pick a QR screenshot from your gallery.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        if (hasCameraPermission) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(260.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(Color.Black)
+                            ) {
+                                QrCameraScannerView(
+                                    torchEnabled = torchEnabled,
+                                    onQrDetected = { raw ->
+                                        val parsed = PeerIdentityCard.fromQrString(raw)
+                                        if (parsed != null) {
+                                            scannedCard = parsed
+                                            isErrorFeedback = false
+                                            scanFeedback = "Verified peer identity: @${parsed.username}"
+                                        } else {
+                                            isErrorFeedback = true
+                                            scanFeedback = "Scanned QR is not a TOGETHER peer card."
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                QrViewfinderOverlay(modifier = Modifier.fillMaxSize())
+                            }
+                        } else {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp)
+                                ) {
+                                    Icon(Icons.Default.CameraAlt, contentDescription = null, tint = AquaTeal, modifier = Modifier.size(34.dp))
+                                    Text(
+                                        text = "Camera permission is required for live QR scanning.",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    Button(
+                                        onClick = { cameraPermLauncher.launch(Manifest.permission.CAMERA) },
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                    ) {
+                                        Text("Grant Camera Permission")
                                     }
-                                },
-                                modifier = Modifier.fillMaxSize()
-                            )
+                                }
+                            }
                         }
-                    }
-                } else {
-                    GlassCard {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth()
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(Icons.Default.CameraAlt, contentDescription = null, tint = AquaTeal, modifier = Modifier.size(36.dp))
-                            Text("Camera permission required for live QR scanning.")
-                            Button(onClick = { cameraPermLauncher.launch(Manifest.permission.CAMERA) }) {
-                                Text("Grant Camera Permission")
+                            OutlinedButton(
+                                onClick = { torchEnabled = !torchEnabled },
+                                enabled = hasCameraPermission,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("qr_torch_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (torchEnabled) Icons.Default.FlashlightOn else Icons.Default.FlashlightOff,
+                                    contentDescription = if (torchEnabled) "Turn flashlight off" else "Turn flashlight on",
+                                    tint = if (torchEnabled) AquaTeal else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (torchEnabled) "Torch On" else "Flashlight",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    galleryQrLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("qr_gallery_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PhotoLibrary,
+                                    contentDescription = null,
+                                    tint = ElectricIndigo,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("From Gallery", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -297,41 +436,53 @@ fun QrDiscoveryScreen(
 
                 // Paste fallback for testing across devices without camera or via clipboard
                 GlassCard {
-                    Text("Or Import from Copied Peer Link", style = MaterialTheme.typography.titleSmall)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    OutlinedTextField(
-                        value = manualUriInput,
-                        onValueChange = { manualUriInput = it },
-                        placeholder = { Text("together://peer?uid=... or JSON") },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("qr_manual_uri_input")
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = {
-                            val parsed = PeerIdentityCard.fromQrString(manualUriInput)
-                            if (parsed != null) {
-                                scannedCard = parsed
-                                scanFeedback = "Loaded peer @${parsed.username}"
-                            } else {
-                                scanFeedback = "Invalid TOGETHER peer link or QR payload."
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Import Peer Identity")
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Or Import from Copied Peer Link", style = MaterialTheme.typography.titleSmall)
+                        OutlinedTextField(
+                            value = manualUriInput,
+                            onValueChange = { manualUriInput = it },
+                            placeholder = { Text("together://peer?uid=... or JSON") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("qr_manual_uri_input")
+                        )
+                        Button(
+                            onClick = {
+                                val parsed = PeerIdentityCard.fromQrString(manualUriInput)
+                                if (parsed != null) {
+                                    scannedCard = parsed
+                                    isErrorFeedback = false
+                                    scanFeedback = "Loaded peer @${parsed.username}"
+                                } else {
+                                    isErrorFeedback = true
+                                    scanFeedback = "Invalid TOGETHER peer link or QR payload."
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                        ) {
+                            Text("Import Peer Identity")
+                        }
                     }
                 }
             }
 
             if (!scanFeedback.isNullOrBlank()) {
-                Text(
-                    text = scanFeedback.orEmpty(),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AquaTeal
-                )
+                val feedbackTint = if (isErrorFeedback) CoralRose else AquaTeal
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = feedbackTint.copy(alpha = 0.14f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = scanFeedback.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = feedbackTint,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                    )
+                }
             }
 
             scannedCard?.let { peer ->
@@ -340,8 +491,20 @@ fun QrDiscoveryScreen(
                         PresenceAvatar(peer.displayName, peer.avatarColorHex, true, 48.dp)
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(peer.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                            Text("@${peer.username} • ${peer.uid}", style = MaterialTheme.typography.bodySmall, color = AquaTeal)
+                            Text(
+                                text = peer.displayName,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "@${peer.username} • ${peer.uid}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AquaTeal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                             if (peer.ecdhPublicKey.isNotBlank()) {
                                 Text(
                                     "Key: ${KeystoreCryptoManager.formatPublicKeyFingerprint(peer.ecdhPublicKey)}",
@@ -355,19 +518,23 @@ fun QrDiscoveryScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedButton(
                             onClick = { onImportPeer(peer, false) },
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
                         ) {
                             Icon(Icons.Default.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Save Contact")
+                            Text("Save Contact", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         Button(
                             onClick = { onImportPeer(peer, true) },
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
                         ) {
                             Icon(Icons.Default.Chat, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Start Chat")
+                            Text("Start Chat", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -376,9 +543,37 @@ fun QrDiscoveryScreen(
     }
 }
 
+@Composable
+private fun QrViewfinderOverlay(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val boxSide = minOf(size.width, size.height) * 0.62f
+        val left = (size.width - boxSide) / 2f
+        val top = (size.height - boxSide) / 2f
+        val right = left + boxSide
+        val bottom = top + boxSide
+        val cornerLen = boxSide * 0.18f
+        val stroke = 4.dp.toPx()
+        val color = Color(0xFF2DD4BF)
+
+        // Top-left
+        drawLine(color, Offset(left, top), Offset(left + cornerLen, top), stroke, StrokeCap.Round)
+        drawLine(color, Offset(left, top), Offset(left, top + cornerLen), stroke, StrokeCap.Round)
+        // Top-right
+        drawLine(color, Offset(right - cornerLen, top), Offset(right, top), stroke, StrokeCap.Round)
+        drawLine(color, Offset(right, top), Offset(right, top + cornerLen), stroke, StrokeCap.Round)
+        // Bottom-left
+        drawLine(color, Offset(left, bottom), Offset(left + cornerLen, bottom), stroke, StrokeCap.Round)
+        drawLine(color, Offset(left, bottom - cornerLen), Offset(left, bottom), stroke, StrokeCap.Round)
+        // Bottom-right
+        drawLine(color, Offset(right - cornerLen, bottom), Offset(right, bottom), stroke, StrokeCap.Round)
+        drawLine(color, Offset(right, bottom - cornerLen), Offset(right, bottom), stroke, StrokeCap.Round)
+    }
+}
+
 @OptIn(ExperimentalGetImage::class)
 @Composable
 private fun QrCameraScannerView(
+    torchEnabled: Boolean,
     onQrDetected: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -388,6 +583,16 @@ private fun QrCameraScannerView(
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val scanner = remember { BarcodeScanning.getClient() }
     var lastDecoded by remember { mutableStateOf("") }
+    var boundCamera by remember { mutableStateOf<Camera?>(null) }
+
+    LaunchedEffect(torchEnabled, boundCamera) {
+        try {
+            if (boundCamera?.cameraInfo?.hasFlashUnit() == true) {
+                boundCamera?.cameraControl?.enableTorch(torchEnabled)
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     DisposableEffect(Unit) {
         val future = ProcessCameraProvider.getInstance(context)
@@ -418,7 +623,7 @@ private fun QrCameraScannerView(
                     }
                 }
                 cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(
+                boundCamera = cameraProvider.bindToLifecycle(
                     lifecycleOwner,
                     CameraSelector.DEFAULT_BACK_CAMERA,
                     preview,
@@ -430,6 +635,7 @@ private fun QrCameraScannerView(
 
         onDispose {
             try {
+                boundCamera?.cameraControl?.enableTorch(false)
                 ProcessCameraProvider.getInstance(context).get().unbindAll()
             } catch (_: Exception) {
             }

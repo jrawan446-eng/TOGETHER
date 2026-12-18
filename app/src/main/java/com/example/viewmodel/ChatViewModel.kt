@@ -235,7 +235,7 @@ class ChatViewModel(
     fun retryMessage(messageId: String) {
         viewModelScope.launch {
             val msg = engine.chatDao.getMessage(currentUserId, messageId) ?: return@launch
-            engine.retryFailedOrPendingMessage(msg)
+            engine.retryFailedOrPendingMessage(msg, resetRetries = true)
         }
     }
 

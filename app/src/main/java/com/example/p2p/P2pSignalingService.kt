@@ -52,6 +52,7 @@ class P2pSignalingService(
     private var reconnectJob: Job? = null
     private var currentUid: String = ""
     private var currentCard: PeerIdentityCard? = null
+    private var myPrivateKeyBase64: String = ""
     private var signalingBaseUrl: String = DEFAULT_NTFY_BASE
     private var customWsUrl: String = ""
 
@@ -62,17 +63,22 @@ class P2pSignalingService(
         myCard: PeerIdentityCard,
         usernameLookupKey: String,
         phoneHashLookupKey: String?,
-        customSignalingUrl: String = ""
+        customSignalingUrl: String = "",
+        myPrivateKeyBase64: String = ""
     ) {
         currentUid = myCard.uid
         currentCard = myCard
+        if (myPrivateKeyBase64.isNotBlank()) {
+            this.myPrivateKeyBase64 = myPrivateKeyBase64
+        }
         customWsUrl = customSignalingUrl.trim()
         signalingBaseUrl = if (customWsUrl.startsWith("http")) customWsUrl.trimEnd('/') else DEFAULT_NTFY_BASE
 
         stopSockets()
 
+        val relayTopic = KeystoreCryptoManager.deriveRelayTopic(myCard.uid)
         val topics = buildList {
-            add(KeystoreCryptoManager.deriveRelayTopic(myCard.uid))
+            add(relayTopic)
             if (usernameLookupKey.isNotBlank()) {
                 add(KeystoreCryptoManager.deriveDiscoveryBucketTopic("u:$usernameLookupKey"))
             }
@@ -82,11 +88,11 @@ class P2pSignalingService(
         }
 
         topics.forEach { topic ->
-            subscribeTopic(topic, since = if (topic == KeystoreCryptoManager.deriveRelayTopic(myCard.uid)) "6h" else "10m")
+            subscribeTopic(topic, since = if (topic == relayTopic) "12h" else "10m")
         }
 
-        // Broadcast our encrypted identity beacon to our username/phone lookup buckets
         scope.launch {
+            pollRelayInboxOnce(relayTopic, myCard)
             publishIdentityBeacon(myCard, usernameLookupKey, phoneHashLookupKey)
         }
     }
@@ -170,11 +176,44 @@ class P2pSignalingService(
         return fetchLatestBeaconFromTopic(topic, key, expectedUsername = null, expectedPhoneHash = phoneHash)
     }
 
-    suspend fun sendEnvelopeToPeer(targetUid: String, envelope: P2pEnvelope): Boolean {
+    suspend fun sendEnvelopeToPeer(
+        targetUid: String,
+        envelope: P2pEnvelope,
+        peerPublicKey: String = ""
+    ): Boolean {
         val topic = KeystoreCryptoManager.deriveRelayTopic(targetUid)
-        val key = CryptoManager.deriveDirectTopicKey(targetUid)
-        val sealed = CryptoManager.encryptWithKey(envelope.toJsonString(), key)
+        val rawJson = envelope.toJsonString()
+        val myPub = currentCard?.ecdhPublicKey.orEmpty()
+        val sharedHex = if (peerPublicKey.isNotBlank() && myPrivateKeyBase64.isNotBlank()) {
+            KeystoreCryptoManager.deriveSharedSecretHex(myPrivateKeyBase64, peerPublicKey)
+        } else null
+        val sealed = if (!sharedHex.isNullOrBlank() && myPub.isNotBlank()) {
+            CryptoManager.encryptEcdhEnvelope(rawJson, sharedHex, myPub)
+                ?: CryptoManager.encryptWithKey(rawJson, CryptoManager.deriveDirectTopicKey(targetUid))
+        } else {
+            CryptoManager.encryptWithKey(rawJson, CryptoManager.deriveDirectTopicKey(targetUid))
+        }
         return postToTopic(topic, sealed)
+    }
+
+    private suspend fun pollRelayInboxOnce(relayTopic: String, card: PeerIdentityCard) = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url("$signalingBaseUrl/$relayTopic/json?poll=1&since=12h")
+                .get()
+                .build()
+            networkMonitor.recordRelayRequest(128L)
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext
+                resp.body?.string().orEmpty().lineSequence().forEach { line ->
+                    if (line.isNotBlank()) {
+                        processEncryptedRelayFrame(line, card)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Relay catch-up poll failed: ${e.message}")
+        }
     }
 
     private suspend fun fetchLatestBeaconFromTopic(
@@ -286,20 +325,32 @@ class P2pSignalingService(
     }
 
     private suspend fun handleRawWsFrame(topic: String, frame: String) {
+        val card = currentCard ?: return
+        processEncryptedRelayFrame(frame, card)
+    }
+
+    private suspend fun processEncryptedRelayFrame(frame: String, card: PeerIdentityCard) {
         try {
             val json = JSONObject(frame)
             if (json.optString("event") != "message") return
             val payloadText = json.optString("message")
-            val card = currentCard ?: return
+            if (payloadText.isBlank()) return
 
-            val candidateKeys = listOfNotNull(
-                CryptoManager.deriveDirectTopicKey(card.uid),
-                if (card.username.isNotBlank()) CryptoManager.deriveDirectTopicKey("dir_u_${card.username.lowercase()}") else null,
-                if (card.phoneHash.isNotBlank()) CryptoManager.deriveDirectTopicKey("dir_p_${card.phoneHash}") else null
-            )
+            val decrypted: String = if (payloadText.startsWith("TG2:")) {
+                val senderPub = CryptoManager.extractTg2SenderPublicKey(payloadText) ?: return
+                if (myPrivateKeyBase64.isBlank()) return
+                val sharedHex = KeystoreCryptoManager.deriveSharedSecretHex(myPrivateKeyBase64, senderPub) ?: return
+                CryptoManager.decryptTg2Envelope(payloadText, sharedHex) ?: return
+            } else {
+                val candidateKeys = listOfNotNull(
+                    CryptoManager.deriveDirectTopicKey(card.uid),
+                    if (card.username.isNotBlank()) CryptoManager.deriveDirectTopicKey("dir_u_${card.username.lowercase()}") else null,
+                    if (card.phoneHash.isNotBlank()) CryptoManager.deriveDirectTopicKey("dir_p_${card.phoneHash}") else null
+                )
+                candidateKeys.firstNotNullOfOrNull { k -> CryptoManager.decryptWithKey(payloadText, k) }
+                    ?: return
+            }
 
-            val decrypted = candidateKeys.firstNotNullOfOrNull { k -> CryptoManager.decryptWithKey(payloadText, k) }
-                ?: return
             val envelope = P2pEnvelope.fromJson(decrypted) ?: return
             if (envelope.senderUid == currentUid) return
             if (!markSeen(envelope.packetId)) return
@@ -318,7 +369,7 @@ class P2pSignalingService(
                     targetUid = envelope.senderUid,
                     payloadJson = card.toJsonString()
                 )
-                sendEnvelopeToPeer(envelope.senderUid, myEnvelope)
+                sendEnvelopeToPeer(envelope.senderUid, myEnvelope, envelope.senderPublicKey)
                 return
             }
 
