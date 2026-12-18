@@ -84,6 +84,7 @@ data class ChatThread(
     val pinnedByUids: List<String> = emptyList(),
     val archivedByUids: List<String> = emptyList(),
     val typingUids: List<String> = emptyList(),
+    val unreadCount: Int = 0,
     val activeActivityType: String = "NONE",
     val activeSessionId: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,

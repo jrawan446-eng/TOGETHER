@@ -364,11 +364,30 @@ private fun ChatThreadCard(
                 )
             }
             Column(horizontalAlignment = Alignment.End) {
-                Text(
-                    text = timeText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (chat.unreadCount > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = AquaTeal
+                        ) {
+                            Text(
+                                text = chat.unreadCount.toString(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondary,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = timeText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 Row {
                     IconButton(onClick = onTogglePin) {
                         Icon(

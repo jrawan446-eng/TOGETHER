@@ -23,8 +23,8 @@ class TogetherNavigationBarTest {
     val composeRule = createComposeRule()
 
     @Test
-    fun `bottom bar displays 5 ordered items and handles selection`() {
-        var selected = TogetherTab.AI_CHAT
+    fun `bottom bar displays 5 ordered items Chat Call TOGETHER Status Contacts without AI tab`() {
+        var selected = TogetherTab.CHAT
         composeRule.setContent {
             TogetherTheme(darkTheme = true) {
                 TogetherBottomBar(
@@ -36,7 +36,7 @@ class TogetherNavigationBarTest {
 
         assertEquals(
             listOf(
-                TogetherTab.AI_CHAT,
+                TogetherTab.CHAT,
                 TogetherTab.CALLS,
                 TogetherTab.TOGETHER,
                 TogetherTab.STATUS,
@@ -45,15 +45,15 @@ class TogetherNavigationBarTest {
             TogetherTab.entries
         )
 
-        composeRule.onNodeWithTag("nav_ai_chat").assertIsDisplayed()
+        composeRule.onNodeWithTag("nav_chat").assertIsDisplayed()
         composeRule.onNodeWithTag("nav_calls").assertIsDisplayed()
         composeRule.onNodeWithTag("nav_together").assertIsDisplayed()
         composeRule.onNodeWithTag("nav_status").assertIsDisplayed()
         composeRule.onNodeWithTag("nav_contacts").assertIsDisplayed()
 
-        composeRule.onNodeWithText("AI Chat").assertIsDisplayed()
-        composeRule.onNodeWithText("Calls").assertIsDisplayed()
-        composeRule.onNodeWithText("Together").assertIsDisplayed()
+        composeRule.onNodeWithText("Chat").assertIsDisplayed()
+        composeRule.onNodeWithText("Call").assertIsDisplayed()
+        composeRule.onNodeWithText("TOGETHER").assertIsDisplayed()
         composeRule.onNodeWithText("Status").assertIsDisplayed()
         composeRule.onNodeWithText("Contacts").assertIsDisplayed()
 

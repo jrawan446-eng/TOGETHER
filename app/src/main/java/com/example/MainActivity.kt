@@ -4,67 +4,104 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Help
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.automirrored.filled.Message
+import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.PrivacyTip
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SupportAgent
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.core.UiState
 import com.example.core.configureAppCheck
-import com.example.data.ChatRepository
+import com.example.data.AuthRepository
 import com.example.data.GeminiAiRepository
-import com.example.data.LiveSessionRepository
-import com.example.data.UserRepository
-import com.example.data.attemptAutoSignIn
-import com.example.data.authStateFlow
-import com.example.data.signOutUser
+import com.example.data.local.TogetherDatabase
+import com.example.model.ChatThread
+import com.example.p2p.PeerIdentityCard
+import com.example.p2p.TogetherP2pEngine
 import com.example.screenshare.AudioCallHardwareManager
 import com.example.screenshare.ScreenShareStateHolder
 import com.example.ui.components.ActiveSessionFloatingBar
 import com.example.ui.components.TogetherBottomBar
 import com.example.ui.components.TogetherTab
 import com.example.ui.screens.ActiveCallScreen
-import com.example.ui.screens.AiChatHubScreen
 import com.example.ui.screens.AiTabScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.CallsTabScreen
 import com.example.ui.screens.ChatDetailScreen
+import com.example.ui.screens.ChatsTabScreen
 import com.example.ui.screens.ContactsTabScreen
 import com.example.ui.screens.ProfileRegistrationDialog
+import com.example.ui.screens.QrDiscoveryScreen
+import com.example.ui.screens.SettingsHubScreen
+import com.example.ui.screens.SettingsSection
 import com.example.ui.screens.StatusPrivacyDialog
 import com.example.ui.screens.StatusTabScreen
 import com.example.ui.screens.StatusViewerOverlay
@@ -73,13 +110,16 @@ import com.example.ui.screens.UploadStatusDialog
 import com.example.ui.screens.WatchRoomScreen
 import com.example.ui.screens.WorkspaceScreen
 import com.example.ui.screens.groupStatusesByAuthor
+import com.example.ui.theme.AmberGold
+import com.example.ui.theme.AquaTeal
+import com.example.ui.theme.CoralRose
+import com.example.ui.theme.ElectricIndigo
+import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.TogetherTheme
 import com.example.viewmodel.AiAssistantViewModel
 import com.example.viewmodel.ChatViewModel
 import com.example.viewmodel.MainViewModel
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.firestore
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -96,87 +136,93 @@ class MainActivity : ComponentActivity() {
 private fun TogetherRoot() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
-    val currentUser by Firebase.auth.authStateFlow().collectAsStateWithLifecycle(
-        initialValue = Firebase.auth.currentUser
-    )
-    var checkingAutoSignIn by remember { mutableStateOf(Firebase.auth.currentUser == null) }
+    val database = remember(context) { TogetherDatabase.getInstance(context) }
+    val authRepository = remember(context, database) {
+        AuthRepository(context, database.accountDao(), database.settingsDao())
+    }
+    val savedAccounts by database.accountDao().observeAllAccounts().collectAsStateWithLifecycle(initialValue = emptyList())
+
+    var activeUid by rememberSaveable { mutableStateOf<String?>(null) }
+    var restoringSession by remember { mutableStateOf(true) }
 
     LaunchedEffect(Unit) {
-        if (Firebase.auth.currentUser == null) {
-            attemptAutoSignIn(
-                context = context,
-                credentialManager = credentialManager,
-                scope = scope,
-                onAuthSuccess = { checkingAutoSignIn = false },
-                onUnauthenticated = { checkingAutoSignIn = false }
-            )
-        } else {
-            checkingAutoSignIn = false
-        }
+        activeUid = authRepository.restoreActiveSessionUid()
+        restoringSession = false
     }
 
-    if (currentUser == null) {
+    if (restoringSession) {
         TogetherTheme(darkTheme = true) {
-            if (checkingAutoSignIn) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
-                }
-            } else {
-                AuthScreen(onAuthSuccess = { checkingAutoSignIn = false })
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
             }
         }
+    } else if (activeUid == null) {
+        TogetherTheme(darkTheme = true) {
+            AuthScreen(
+                authRepository = authRepository,
+                savedAccounts = savedAccounts,
+                onAuthSuccess = { uid -> activeUid = uid }
+            )
+        }
     } else {
-        val user = currentUser!!
-        key(user.uid) {
+        val uid = activeUid!!
+        key(uid) {
             AuthenticatedTogetherApp(
-                uid = user.uid,
-                googleDisplayName = user.displayName.orEmpty(),
+                uid = uid,
+                database = database,
                 onSignOut = {
-                    signOutUser(credentialManager = credentialManager, scope = scope)
+                    scope.launch {
+                        authRepository.logout(uid)
+                        activeUid = null
+                    }
+                },
+                onAccountDeleted = {
+                    activeUid = null
                 }
             )
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AuthenticatedTogetherApp(
     uid: String,
-    googleDisplayName: String,
-    onSignOut: () -> Unit
+    database: TogetherDatabase,
+    onSignOut: () -> Unit,
+    onAccountDeleted: () -> Unit
 ) {
     val context = LocalContext.current
-    val db = remember(context) {
-        Firebase.firestore(context.getString(R.string.firestore_database_id))
-    }
-    val userRepository = remember(db) { UserRepository(db) }
-    val chatRepository = remember(db) { ChatRepository(db) }
-    val liveSessionRepository = remember(db) { LiveSessionRepository(db) }
+    val scope = rememberCoroutineScope()
+    val engine = remember(uid) { TogetherP2pEngine(context) }
     val geminiRepository = remember { GeminiAiRepository() }
+
+    LaunchedEffect(uid) {
+        engine.startForUser(uid)
+    }
+
+    DisposableEffect(uid) {
+        onDispose {
+            engine.stop()
+        }
+    }
 
     val mainViewModel: MainViewModel = viewModel(
         key = "main_$uid",
         factory = viewModelFactory {
-            initializer {
-                MainViewModel(userRepository, chatRepository, liveSessionRepository, uid)
-            }
+            initializer { MainViewModel(engine, uid) }
         }
     )
     val chatViewModel: ChatViewModel = viewModel(
         key = "chat_$uid",
         factory = viewModelFactory {
-            initializer {
-                ChatViewModel(chatRepository, uid)
-            }
+            initializer { ChatViewModel(engine, geminiRepository, uid) }
         }
     )
     val aiViewModel: AiAssistantViewModel = viewModel(
         key = "ai_$uid",
         factory = viewModelFactory {
-            initializer {
-                AiAssistantViewModel(geminiRepository, liveSessionRepository, uid)
-            }
+            initializer { AiAssistantViewModel(geminiRepository, engine, uid) }
         }
     )
 
@@ -185,6 +231,9 @@ private fun AuthenticatedTogetherApp(
         onDispose { hardwareManager.release() }
     }
 
+    val appSettings by mainViewModel.appSettings.collectAsStateWithLifecycle()
+    val usageHistory by mainViewModel.usageHistory.collectAsStateWithLifecycle()
+    val myAccount by mainViewModel.myAccount.collectAsStateWithLifecycle()
     val myProfileState by mainViewModel.myProfile.collectAsStateWithLifecycle()
     val contactsState by mainViewModel.contacts.collectAsStateWithLifecycle()
     val directoryState by mainViewModel.directoryUsers.collectAsStateWithLifecycle()
@@ -197,13 +246,18 @@ private fun AuthenticatedTogetherApp(
     val callSessionsState by mainViewModel.callSessions.collectAsStateWithLifecycle()
     val watchRoomsState by mainViewModel.watchRooms.collectAsStateWithLifecycle()
     val workspacesState by mainViewModel.workspaces.collectAsStateWithLifecycle()
-    val activeCallId by mainViewModel.activeCallId.collectAsStateWithLifecycle()
+    val activeCall by mainViewModel.activeCallSession.collectAsStateWithLifecycle()
+    val incomingCallInvite by mainViewModel.incomingCallInvite.collectAsStateWithLifecycle()
     val isCallMinimized by mainViewModel.isCallMinimized.collectAsStateWithLifecycle()
     val activeWatchRoomId by mainViewModel.activeWatchRoomId.collectAsStateWithLifecycle()
     val activeWorkspaceId by mainViewModel.activeWorkspaceId.collectAsStateWithLifecycle()
     val activeCallAnnotations by mainViewModel.activeCallAnnotations.collectAsStateWithLifecycle()
     val activeWorkspaceTasks by mainViewModel.activeWorkspaceTasks.collectAsStateWithLifecycle()
     val activeWorkspaceStrokes by mainViewModel.activeWorkspaceStrokes.collectAsStateWithLifecycle()
+    val webRtcState by mainViewModel.webRtcState.collectAsStateWithLifecycle()
+    val quotaSummary by mainViewModel.quotaSummary.collectAsStateWithLifecycle()
+    val relayConnected by mainViewModel.relayConnected.collectAsStateWithLifecycle()
+    val nearbyLanPeers by mainViewModel.nearbyLanPeers.collectAsStateWithLifecycle()
     val bannerMessage by mainViewModel.bannerMessage.collectAsStateWithLifecycle()
 
     val selectedChat by chatViewModel.selectedChat.collectAsStateWithLifecycle()
@@ -212,6 +266,7 @@ private fun AuthenticatedTogetherApp(
     val editingTarget by chatViewModel.editingTarget.collectAsStateWithLifecycle()
     val searchQuery by chatViewModel.searchQuery.collectAsStateWithLifecycle()
     val chatError by chatViewModel.chatError.collectAsStateWithLifecycle()
+    val aiThinking by chatViewModel.aiThinking.collectAsStateWithLifecycle()
 
     val aiSessionsState by aiViewModel.sessions.collectAsStateWithLifecycle()
     val selectedAiSessionId by aiViewModel.selectedSessionId.collectAsStateWithLifecycle()
@@ -225,17 +280,18 @@ private fun AuthenticatedTogetherApp(
 
     val myProfile = (myProfileState as? UiState.Success)?.data
     val darkTheme = myProfile?.darkThemeEnabled ?: true
-    val currentUserName = myProfile?.displayName?.ifBlank { myProfile.username }
-        ?: googleDisplayName.ifBlank { "Member" }
+    val currentUserName = myProfile?.displayName?.ifBlank { myProfile.username } ?: "Member"
 
     val contactsList = (contactsState as? UiState.Success)?.data.orEmpty()
     val directoryList = (directoryState as? UiState.Success)?.data.orEmpty()
     val chatList = (chatsState as? UiState.Success)?.data.orEmpty()
-    val callSessions = (callSessionsState as? UiState.Success)?.data.orEmpty()
     val watchRooms = (watchRoomsState as? UiState.Success)?.data.orEmpty()
     val workspaces = (workspacesState as? UiState.Success)?.data.orEmpty()
 
-    var currentTab by rememberSaveable { mutableStateOf(TogetherTab.AI_CHAT) }
+    var currentTab by rememberSaveable { mutableStateOf(TogetherTab.CHAT) }
+    var topMenuExpanded by remember { mutableStateOf(false) }
+    var activeSettingsSection by remember { mutableStateOf<SettingsSection?>(null) }
+    var qrScreenOpen by remember { mutableStateOf(false) }
     var showEditProfileDialog by remember { mutableStateOf(false) }
     var showUploadStatusDialog by remember { mutableStateOf(false) }
     var uploadStatusInitialMode by remember { mutableStateOf("TEXT") }
@@ -243,6 +299,10 @@ private fun AuthenticatedTogetherApp(
     var activeStatusAuthorUid by remember { mutableStateOf<String?>(null) }
     var sharedAiOverlayOpen by remember { mutableStateOf(false) }
     var sharedChatContextExcerpt by remember { mutableStateOf<String?>(null) }
+
+    val myIdentityCard by produceState<PeerIdentityCard?>(initialValue = null, myAccount, nearbyLanPeers) {
+        value = mainViewModel.getMyIdentityCard()
+    }
 
     val statusGroups = remember(statusesState, contactsList, myProfile?.blockedUids, uid) {
         groupStatusesByAuthor(
@@ -269,24 +329,52 @@ private fun AuthenticatedTogetherApp(
         }
     }
 
-    val activeCall = callSessions.firstOrNull { it.id == activeCallId && it.status != "ENDED" }
     val activeWatchRoom = watchRooms.firstOrNull { it.id == activeWatchRoomId }
     val activeWorkspace = workspaces.firstOrNull { it.id == activeWorkspaceId }
     val syncedSelectedChat = selectedChat?.let { sel -> chatList.firstOrNull { it.id == sel.id } ?: sel }
 
     TogetherTheme(darkTheme = darkTheme) {
-        if (myProfileState is UiState.Success && (myProfile == null || showEditProfileDialog)) {
+        // Incoming Real WebRTC Call Invitation Dialog
+        incomingCallInvite?.let { invite ->
+            AlertDialog(
+                onDismissRequest = {},
+                icon = { Icon(Icons.Default.Call, contentDescription = null, tint = EmeraldLive) },
+                title = { Text("Incoming ${invite.callType} Call") },
+                text = { Text("${invite.callerName} is calling you on TOGETHER (Direct P2P).") },
+                confirmButton = {
+                    Button(
+                        onClick = { mainViewModel.acceptIncomingCall(invite) },
+                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldLive, contentColor = Color.Black)
+                    ) {
+                        Icon(Icons.Default.Call, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Accept")
+                    }
+                },
+                dismissButton = {
+                    Button(
+                        onClick = { mainViewModel.rejectIncomingCall(invite) },
+                        colors = ButtonDefaults.buttonColors(containerColor = CoralRose)
+                    ) {
+                        Icon(Icons.Default.CallEnd, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Decline")
+                    }
+                }
+            )
+        }
+
+        if (showEditProfileDialog) {
             ProfileRegistrationDialog(
                 initialProfile = myProfile,
-                googleDisplayName = googleDisplayName,
-                isDismissible = myProfile != null,
-                onSave = { displayName, username, countryCode, phone, verified, status, discoverable ->
+                isDismissible = true,
+                onSave = { displayName, username, countryCode, phone, status, discoverable, photoUri ->
                     mainViewModel.saveUserProfile(
                         displayName = displayName,
                         username = username,
                         countryCode = countryCode,
                         phoneNumber = phone,
-                        phoneVerified = verified,
+                        phoneVerified = true,
                         statusText = status,
                         lastSeenVisibility = myProfile?.lastSeenVisibility ?: "EVERYONE",
                         whoCanMessage = myProfile?.whoCanMessage ?: "EVERYONE",
@@ -294,7 +382,7 @@ private fun AuthenticatedTogetherApp(
                         darkThemeEnabled = myProfile?.darkThemeEnabled ?: true,
                         discoverableByPhone = discoverable,
                         avatarColorHex = myProfile?.avatarColorHex ?: "#6366F1",
-                        photoUri = myProfile?.photoUri,
+                        photoUri = photoUri ?: myProfile?.photoUri,
                         onSuccess = { showEditProfileDialog = false }
                     )
                 },
@@ -344,23 +432,109 @@ private fun AuthenticatedTogetherApp(
         }
 
         Box(modifier = Modifier.fillMaxSize()) {
-            // 1. Primary 5-Item Shell with Elevated Center Together Action
+            // 1. Primary 5-Item Shell (Chat, Call, TOGETHER, Status, Contacts) + Special Top Menu
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                 val useRail = maxWidth >= 600.dp
 
                 Scaffold(
                     contentWindowInsets = WindowInsets.safeDrawing,
                     snackbarHost = { SnackbarHost(snackbarHostState) },
+                    topBar = {
+                        TopAppBar(
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surface
+                            ),
+                            title = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = "TOGETHER",
+                                        fontWeight = FontWeight.Bold,
+                                        color = ElectricIndigo
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (quotaSummary.isOnline) AquaTeal.copy(alpha = 0.16f) else AmberGold.copy(alpha = 0.16f)
+                                    ) {
+                                        Text(
+                                            text = if (nearbyLanPeers.isNotEmpty()) {
+                                                "LAN P2P (${nearbyLanPeers.size})"
+                                            } else if (relayConnected) {
+                                                "P2P Online"
+                                            } else if (quotaSummary.isOnline) {
+                                                "Direct Ready"
+                                            } else {
+                                                "Offline Queue"
+                                            },
+                                            style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
+                                            color = if (quotaSummary.isOnline) AquaTeal else AmberGold,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                            },
+                            actions = {
+                                IconButton(
+                                    onClick = { qrScreenOpen = true },
+                                    modifier = Modifier.testTag("top_qr_button")
+                                ) {
+                                    Icon(Icons.Default.QrCode2, contentDescription = "QR Identity & Scanner", tint = AquaTeal)
+                                }
+                                Box {
+                                    IconButton(
+                                        onClick = { topMenuExpanded = true },
+                                        modifier = Modifier.testTag("top_menu_button")
+                                    ) {
+                                        Icon(Icons.Default.MoreVert, contentDescription = "TOGETHER menu")
+                                    }
+                                    DropdownMenu(
+                                        expanded = topMenuExpanded,
+                                        onDismissRequest = { topMenuExpanded = false }
+                                    ) {
+                                        val menuItems = listOf(
+                                            SettingsSection.SETTINGS to Icons.Default.Settings,
+                                            SettingsSection.ACCOUNT to Icons.Default.AccountCircle,
+                                            SettingsSection.PRIVACY to Icons.Default.PrivacyTip,
+                                            SettingsSection.SECURITY to Icons.Default.Security,
+                                            SettingsSection.MESSAGES to Icons.AutoMirrored.Filled.Message,
+                                            SettingsSection.CUSTOMIZATION to Icons.Default.Palette,
+                                            SettingsSection.SUPPORT to Icons.Default.SupportAgent,
+                                            SettingsSection.HELP to Icons.AutoMirrored.Filled.Help
+                                        )
+                                        menuItems.forEach { (sec, icon) ->
+                                            DropdownMenuItem(
+                                                text = { Text(sec.title) },
+                                                leadingIcon = { Icon(icon, contentDescription = null) },
+                                                onClick = {
+                                                    topMenuExpanded = false
+                                                    activeSettingsSection = sec
+                                                }
+                                            )
+                                        }
+                                        HorizontalDivider()
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.sign_out), color = CoralRose) },
+                                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, tint = CoralRose) },
+                                            onClick = {
+                                                topMenuExpanded = false
+                                                onSignOut()
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        )
+                    },
                     bottomBar = {
                         if (!useRail) {
                             Column {
                                 if (activeCall != null && isCallMinimized) {
                                     ActiveSessionFloatingBar(
-                                        title = activeCall.title,
+                                        title = activeCall!!.title,
                                         subtitle = if (screenShareState.active) "Live Screen Share Active • Tap to return" else "Ongoing Call • Tap to return",
                                         screenSharingActive = screenShareState.active,
                                         onExpand = { mainViewModel.setCallMinimized(false) },
-                                        onEnd = { mainViewModel.endActiveCall(activeCall, 0L) }
+                                        onEnd = { mainViewModel.endActiveCall(activeCall!!, 0L) }
                                     )
                                 }
                                 TogetherBottomBar(
@@ -399,19 +573,48 @@ private fun AuthenticatedTogetherApp(
                         }
 
                         Column(modifier = Modifier.weight(1f).fillMaxSize()) {
+                            if (quotaSummary.warningMessage != null) {
+                                Surface(
+                                    color = AmberGold.copy(alpha = 0.14f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 4.dp),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(Icons.Default.Warning, contentDescription = null, tint = AmberGold, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = quotaSummary.warningMessage.orEmpty(),
+                                                style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
+                                                color = AmberGold
+                                            )
+                                        }
+                                        TextButton(onClick = { activeSettingsSection = SettingsSection.SETTINGS }) {
+                                            Text("Monitor")
+                                        }
+                                    }
+                                }
+                            }
+
                             if (useRail && activeCall != null && isCallMinimized) {
                                 ActiveSessionFloatingBar(
-                                    title = activeCall.title,
+                                    title = activeCall!!.title,
                                     subtitle = if (screenShareState.active) "Live Screen Share Active" else "Ongoing Call",
                                     screenSharingActive = screenShareState.active,
                                     onExpand = { mainViewModel.setCallMinimized(false) },
-                                    onEnd = { mainViewModel.endActiveCall(activeCall, 0L) }
+                                    onEnd = { mainViewModel.endActiveCall(activeCall!!, 0L) }
                                 )
                             }
 
                             Box(modifier = Modifier.weight(1f).fillMaxSize()) {
                                 when (currentTab) {
-                                    TogetherTab.AI_CHAT -> AiChatHubScreen(
+                                    TogetherTab.CHAT -> ChatsTabScreen(
                                         chatsState = chatsState,
                                         contacts = contactsList,
                                         directoryUsers = directoryList,
@@ -421,24 +624,20 @@ private fun AuthenticatedTogetherApp(
                                         onCreateDirectChat = { profile ->
                                             mainViewModel.addContactAndOpenChat(profile) { chatId ->
                                                 val match = chatList.firstOrNull { it.id == chatId }
-                                                if (match != null) {
-                                                    chatViewModel.selectChat(match)
-                                                } else {
-                                                    chatViewModel.selectChat(
-                                                        com.example.model.ChatThread(
-                                                            id = chatId,
-                                                            chatType = "DIRECT",
-                                                            title = profile.displayName,
-                                                            memberUids = listOf(uid, profile.userId)
-                                                        )
+                                                chatViewModel.selectChat(
+                                                    match ?: ChatThread(
+                                                        id = chatId,
+                                                        chatType = "DIRECT",
+                                                        title = profile.displayName,
+                                                        memberUids = listOf(uid, profile.userId)
                                                     )
-                                                }
+                                                )
                                             }
                                         },
                                         onCreateGroupChat = { title, memberUids, summary ->
                                             mainViewModel.createGroupChat(title, memberUids, summary) { chatId ->
                                                 chatViewModel.selectChat(
-                                                    com.example.model.ChatThread(
+                                                    ChatThread(
                                                         id = chatId,
                                                         chatType = "GROUP",
                                                         title = title,
@@ -450,41 +649,7 @@ private fun AuthenticatedTogetherApp(
                                         },
                                         onTogglePin = { mainViewModel.togglePinChat(it) },
                                         onToggleArchive = { mainViewModel.toggleArchiveChat(it) },
-                                        onNavigateToContacts = { currentTab = TogetherTab.CONTACTS },
-                                        sessionsState = aiSessionsState,
-                                        selectedSessionId = selectedAiSessionId,
-                                        turns = aiTurns,
-                                        streamState = aiStreamState,
-                                        entertainmentSuggestions = entertainmentSuggestions,
-                                        attachedImage = attachedImage,
-                                        ttsEnabled = ttsEnabled,
-                                        currentUserName = currentUserName,
-                                        onSelectAiSession = { aiViewModel.selectSession(it) },
-                                        onCreateAiSession = { title, mode, members, consent ->
-                                            aiViewModel.createOrOpenSession(title, mode, members, "", consent)
-                                        },
-                                        onUpdateAiSessionSettings = { session, mode, consent ->
-                                            aiViewModel.updateSessionModeAndConsent(session, mode, consent)
-                                        },
-                                        onAttachAiImage = { aiViewModel.setAttachedImage(it) },
-                                        onToggleAiTts = { aiViewModel.toggleTts() },
-                                        onSendAiPrompt = { session, prompt, ctx, onFinished ->
-                                            aiViewModel.sendPrompt(session, currentUserName, prompt, ctx, onFinished)
-                                        },
-                                        onClearAiError = { aiViewModel.clearError() },
-                                        onLaunchWatchFromSuggestion = { suggestion, memberUids ->
-                                            val videoId = suggestion.suggestedVideoId.ifBlank { "aqz-KE-bpKQ" }
-                                            mainViewModel.createWatchRoom(
-                                                title = "Watch: ${suggestion.title.take(30)}",
-                                                videoTitle = suggestion.title,
-                                                youtubeVideoId = videoId,
-                                                watchMode = "SYNC_VIDEO",
-                                                privacy = "FRIENDS",
-                                                memberUids = memberUids.filter { it != uid }
-                                            ) {
-                                                currentTab = TogetherTab.TOGETHER
-                                            }
-                                        }
+                                        onNavigateToContacts = { currentTab = TogetherTab.CONTACTS }
                                     )
 
                                     TogetherTab.CALLS -> CallsTabScreen(
@@ -543,8 +708,11 @@ private fun AuthenticatedTogetherApp(
                                         searchResults = searchResults,
                                         isSearching = isSearching,
                                         deviceContacts = deviceContacts,
+                                        lanPeersCount = nearbyLanPeers.size,
                                         currentUserId = uid,
                                         onSearchGlobal = { mainViewModel.searchGlobalUsers(it) },
+                                        onOpenQrDiscovery = { qrScreenOpen = true },
+                                        onOpenSettings = { activeSettingsSection = SettingsSection.SETTINGS },
                                         onEditProfile = { showEditProfileDialog = true },
                                         onToggleTheme = { mainViewModel.toggleDarkTheme(it) },
                                         onUpdatePrivacy = { lastSeen, whoMsg ->
@@ -570,18 +738,14 @@ private fun AuthenticatedTogetherApp(
                                         onStartChat = { profile ->
                                             mainViewModel.addContactAndOpenChat(profile) { chatId ->
                                                 val match = chatList.firstOrNull { it.id == chatId }
-                                                if (match != null) {
-                                                    chatViewModel.selectChat(match)
-                                                } else {
-                                                    chatViewModel.selectChat(
-                                                        com.example.model.ChatThread(
-                                                            id = chatId,
-                                                            chatType = "DIRECT",
-                                                            title = profile.displayName,
-                                                            memberUids = listOf(uid, profile.userId)
-                                                        )
+                                                chatViewModel.selectChat(
+                                                    match ?: ChatThread(
+                                                        id = chatId,
+                                                        chatType = "DIRECT",
+                                                        title = profile.displayName,
+                                                        memberUids = listOf(uid, profile.userId)
                                                     )
-                                                }
+                                                )
                                             }
                                         },
                                         onCallContact = { peerUid, name, isVideo ->
@@ -607,7 +771,7 @@ private fun AuthenticatedTogetherApp(
                 }
             }
 
-            // 2. Full-Screen Chat Detail Overlay
+            // 2. Full-Screen Chat Detail Overlay (with In-Chat Peer & AI Send)
             if (syncedSelectedChat != null) {
                 ChatDetailScreen(
                     chat = syncedSelectedChat,
@@ -620,23 +784,32 @@ private fun AuthenticatedTogetherApp(
                     currentUserId = uid,
                     currentUserName = currentUserName,
                     hardwareManager = hardwareManager,
+                    aiEnabled = appSettings.aiEnabled && appSettings.aiProvider != "NONE",
+                    aiThinking = aiThinking,
+                    transferProgress = webRtcState.lastTransferProgress,
                     onBack = { chatViewModel.selectChat(null) },
                     onSearchChange = { chatViewModel.updateSearchQuery(it) },
                     onSendMessage = { type, body, mediaName, mediaMeta ->
                         chatViewModel.sendTextOrMediaMessage(
+                            context = context,
                             chat = syncedSelectedChat,
-                            senderName = currentUserName,
                             messageType = type,
                             plainBody = body,
                             mediaName = mediaName,
                             mediaMeta = mediaMeta
                         )
                     },
+                    onSendAiInChat = { prompt, isPrivate ->
+                        chatViewModel.sendAiMessageInsideChat(syncedSelectedChat, prompt, isPrivate)
+                    },
+                    onRetryMessage = { msgId -> chatViewModel.retryMessage(msgId) },
+                    onCancelTransfer = { msgId -> chatViewModel.cancelMediaTransfer(msgId) },
+                    onOpenAiSettings = { activeSettingsSection = SettingsSection.SETTINGS },
                     onSetReply = { chatViewModel.setReplyTarget(it) },
                     onSetEdit = { chatViewModel.setEditingTarget(it) },
                     onDeleteMessage = { msgId -> chatViewModel.deleteMessage(syncedSelectedChat.id, msgId) },
                     onReactMessage = { msg, emoji -> chatViewModel.toggleReaction(syncedSelectedChat.id, msg, emoji) },
-                    onForwardMessage = { target, msg -> chatViewModel.forwardMessage(target, currentUserName, msg) },
+                    onForwardMessage = { target, msg -> chatViewModel.forwardMessage(target, msg) },
                     onUpdatePrivacy = { hours, e2ee -> chatViewModel.updateChatPrivacySettings(syncedSelectedChat, hours, e2ee) },
                     onTypingChange = { typing -> chatViewModel.setTyping(syncedSelectedChat, typing) },
                     onStartVoiceCall = {
@@ -682,7 +855,7 @@ private fun AuthenticatedTogetherApp(
                 )
             }
 
-            // 3. Full-Screen Collaborative Workspace Overlay
+            // 3. Collaborative Workspace Overlay
             if (activeWorkspace != null) {
                 WorkspaceScreen(
                     workspace = activeWorkspace,
@@ -700,21 +873,26 @@ private fun AuthenticatedTogetherApp(
                         mainViewModel.clearWhiteboard(activeWorkspace.id, activeWorkspaceStrokes)
                     },
                     onSummarizeWithAi = { promptText ->
-                        sharedChatContextExcerpt = promptText
-                        aiViewModel.createOrOpenSession(
-                            title = "AI Brief: ${activeWorkspace.title}",
-                            mode = "BRAINSTORM",
-                            memberUids = activeWorkspace.memberUids,
-                            contextConsentGranted = true
-                        ) { session ->
-                            sharedAiOverlayOpen = true
-                            aiViewModel.sendPrompt(session, currentUserName, promptText, null)
+                        if (!appSettings.aiEnabled || appSettings.aiProvider == "NONE") {
+                            activeSettingsSection = SettingsSection.SETTINGS
+                            mainViewModel.showBanner("Enable AI in Settings first to summarize Workspace.")
+                        } else {
+                            sharedChatContextExcerpt = promptText
+                            aiViewModel.createOrOpenSession(
+                                title = "AI Brief: ${activeWorkspace.title}",
+                                mode = "BRAINSTORM",
+                                memberUids = activeWorkspace.memberUids,
+                                contextConsentGranted = true
+                            ) { session ->
+                                sharedAiOverlayOpen = true
+                                aiViewModel.sendPrompt(session, currentUserName, promptText, null)
+                            }
                         }
                     }
                 )
             }
 
-            // 4. Full-Screen Together Watch Room Overlay
+            // 4. Watch Together Overlay
             if (activeWatchRoom != null) {
                 WatchRoomScreen(
                     room = activeWatchRoom,
@@ -731,7 +909,7 @@ private fun AuthenticatedTogetherApp(
                 )
             }
 
-            // 5. Shared AI Overlay (launched from Chat, Call, or Workspace)
+            // 5. Shared AI Overlay (opened directly from inside Chat, Call, or Workspace)
             if (sharedAiOverlayOpen) {
                 AiTabScreen(
                     sessionsState = aiSessionsState,
@@ -774,7 +952,7 @@ private fun AuthenticatedTogetherApp(
                 )
             }
 
-            // 6. Full-Screen Status Story Viewer Overlay
+            // 6. Status Story Viewer Overlay
             if (activeStatusGroup != null) {
                 StatusViewerOverlay(
                     group = activeStatusGroup,
@@ -788,44 +966,125 @@ private fun AuthenticatedTogetherApp(
                 )
             }
 
-            // 7. Active Call & Dual Screen Mode Overlay (topmost when not minimized)
+            // 7. QR Discovery & Identity Overlay
+            if (qrScreenOpen) {
+                QrDiscoveryScreen(
+                    myCard = myIdentityCard,
+                    onBack = { qrScreenOpen = false },
+                    onImportPeer = { card, openChat ->
+                        mainViewModel.importQrPeer(card, openChat) { thread ->
+                            qrScreenOpen = false
+                            if (openChat) {
+                                chatViewModel.selectChat(thread)
+                            }
+                        }
+                    }
+                )
+            }
+
+            // 8. Top Menu Settings Hub Overlay (8 Functional Sections)
+            activeSettingsSection?.let { initialSec ->
+                SettingsHubScreen(
+                    initialSection = initialSec,
+                    account = myAccount,
+                    userProfile = myProfile,
+                    settings = appSettings,
+                    quotaSummary = quotaSummary,
+                    relayConnected = relayConnected,
+                    lanPeerCount = nearbyLanPeers.size,
+                    usageHistory = usageHistory,
+                    onBack = { activeSettingsSection = null },
+                    onEditProfile = { showEditProfileDialog = true },
+                    onOpenQrDiscovery = {
+                        activeSettingsSection = null
+                        qrScreenOpen = true
+                    },
+                    onSaveProfile = { updated ->
+                        mainViewModel.saveUserProfile(
+                            displayName = updated.displayName,
+                            username = updated.username,
+                            countryCode = updated.countryCode,
+                            phoneNumber = updated.phoneNumber,
+                            phoneVerified = true,
+                            statusText = updated.statusText,
+                            lastSeenVisibility = updated.lastSeenVisibility,
+                            whoCanMessage = updated.whoCanMessage,
+                            readReceiptsEnabled = updated.readReceiptsEnabled,
+                            darkThemeEnabled = updated.darkThemeEnabled,
+                            discoverableByPhone = updated.discoverableByPhone,
+                            avatarColorHex = updated.avatarColorHex,
+                            photoUri = updated.photoUri
+                        )
+                    },
+                    onUpdateSettings = { transform -> mainViewModel.updateAppSettings(transform) },
+                    onUnblockUser = { targetUid -> mainViewModel.toggleBlockUser(targetUid) },
+                    onFlushOfflineQueue = {
+                        scope.launch { engine.flushOfflineQueue() }
+                    },
+                    onLogout = {
+                        activeSettingsSection = null
+                        onSignOut()
+                    },
+                    onDeleteLocalAccount = {
+                        mainViewModel.deleteLocalAccountAndData(context) {
+                            activeSettingsSection = null
+                            onAccountDeleted()
+                        }
+                    }
+                )
+            }
+
+            // 9. Active WebRTC Call & Dual Screen Mode Overlay
             if (activeCall != null && !isCallMinimized) {
                 ActiveCallScreen(
-                    call = activeCall,
+                    call = activeCall!!,
                     annotations = activeCallAnnotations,
                     currentUserId = uid,
                     hardwareManager = hardwareManager,
+                    webRtcState = webRtcState,
+                    eglBase = engine.webRtcManager.eglBase,
+                    onStartWebRtcScreenShare = { intent -> mainViewModel.startWebRtcScreenShare(intent) },
+                    onStopWebRtcScreenShare = { mainViewModel.stopWebRtcScreenShare() },
+                    onSwitchCamera = { mainViewModel.switchCallCamera() },
+                    onSetMicMuted = { muted -> mainViewModel.setCallMicMuted(muted) },
+                    onSetVideoEnabled = { enabled -> mainViewModel.setCallVideoEnabled(enabled) },
                     onMinimize = { mainViewModel.setCallMinimized(true) },
-                    onEndCall = { duration -> mainViewModel.endActiveCall(activeCall, duration) },
+                    onEndCall = { duration -> mainViewModel.endActiveCall(activeCall!!, duration) },
                     onUpdateScreenShare = { mine, dual ->
-                        mainViewModel.updateCallScreenShare(activeCall, mine, dual)
+                        mainViewModel.updateCallScreenShare(activeCall!!, mine, dual)
                     },
                     onUpdateLayoutAndBandwidth = { layout, bw ->
-                        mainViewModel.updateCallLayoutAndBandwidth(activeCall.id, layout, bw)
+                        mainViewModel.updateCallLayoutAndBandwidth(activeCall!!.id, layout, bw)
                     },
                     onAddAnnotation = { kind, instruction, points ->
-                        mainViewModel.addRemoteAnnotation(activeCall, kind, instruction, points)
+                        mainViewModel.addRemoteAnnotation(activeCall!!, kind, instruction, points)
                     },
                     onOpenWatchRoom = {
                         mainViewModel.setCallMinimized(true)
                         mainViewModel.createWatchRoom(
-                            title = "Watch: ${activeCall.title}",
+                            title = "Watch: ${activeCall!!.title}",
                             videoTitle = "Big Buck Bunny (Open Movie)",
                             youtubeVideoId = "aqz-KE-bpKQ",
                             watchMode = "SYNC_VIDEO",
                             privacy = "FRIENDS",
-                            memberUids = activeCall.memberUids
+                            memberUids = activeCall!!.memberUids
                         ) {}
                     },
                     onOpenSharedAi = {
-                        mainViewModel.setCallMinimized(true)
-                        aiViewModel.createOrOpenSession(
-                            title = "Call AI: ${activeCall.title}",
-                            mode = "ASSISTANT",
-                            memberUids = activeCall.memberUids,
-                            contextConsentGranted = false
-                        ) {
-                            sharedAiOverlayOpen = true
+                        if (!appSettings.aiEnabled || appSettings.aiProvider == "NONE") {
+                            mainViewModel.setCallMinimized(true)
+                            activeSettingsSection = SettingsSection.SETTINGS
+                            mainViewModel.showBanner("Enable AI in Settings first.")
+                        } else {
+                            mainViewModel.setCallMinimized(true)
+                            aiViewModel.createOrOpenSession(
+                                title = "Call AI: ${activeCall!!.title}",
+                                mode = "ASSISTANT",
+                                memberUids = activeCall!!.memberUids,
+                                contextConsentGranted = false
+                            ) {
+                                sharedAiOverlayOpen = true
+                            }
                         }
                     }
                 )

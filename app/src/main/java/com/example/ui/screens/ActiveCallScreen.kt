@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -19,7 +20,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -44,10 +43,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BluetoothAudio
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Cameraswitch
-import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Draw
-import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Mic
@@ -65,7 +62,6 @@ import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -103,6 +99,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.findActivity
 import com.example.model.CallSession
 import com.example.model.RemoteAnnotation
+import com.example.p2p.WebRtcSessionState
 import com.example.screenshare.AudioCallHardwareManager
 import com.example.screenshare.AudioRoute
 import com.example.screenshare.NetworkQuality
@@ -116,6 +113,10 @@ import com.example.ui.theme.ElectricIndigo
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.ObsidianDeep
 import kotlinx.coroutines.delay
+import org.webrtc.EglBase
+import org.webrtc.RendererCommon
+import org.webrtc.SurfaceViewRenderer
+import org.webrtc.VideoTrack
 
 @Composable
 fun ActiveCallScreen(
@@ -123,6 +124,13 @@ fun ActiveCallScreen(
     annotations: List<RemoteAnnotation>,
     currentUserId: String,
     hardwareManager: AudioCallHardwareManager,
+    webRtcState: WebRtcSessionState,
+    eglBase: EglBase,
+    onStartWebRtcScreenShare: (Intent) -> Unit,
+    onStopWebRtcScreenShare: () -> Unit,
+    onSwitchCamera: () -> Unit,
+    onSetMicMuted: (Boolean) -> Unit,
+    onSetVideoEnabled: (Boolean) -> Unit,
     onMinimize: () -> Unit,
     onEndCall: (Long) -> Unit,
     onUpdateScreenShare: (Boolean, Boolean) -> Unit,
@@ -169,11 +177,20 @@ fun ActiveCallScreen(
         hasCameraPerm = result[Manifest.permission.CAMERA] == true || hasCameraPerm
     }
 
+    val bluetoothPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            hardwareManager.setAudioRoute(AudioRoute.BLUETOOTH, micMuted)
+        }
+    }
+
     val mediaProjectionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             ScreenShareForegroundService.startService(context, result.resultCode, result.data!!)
+            onStartWebRtcScreenShare(result.data!!)
             onUpdateScreenShare(true, dualPeerStreamEnabled)
         }
     }
@@ -248,7 +265,6 @@ fun ActiveCallScreen(
             .navigationBarsPadding()
             .padding(12.dp)
     ) {
-        // Top Call Bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
@@ -262,7 +278,7 @@ fun ActiveCallScreen(
                     val mins = elapsedSeconds / 60
                     val secs = elapsedSeconds % 60
                     Text(
-                        text = "%02d:%02d • WebRTC ${call.bandwidthMode}".format(mins, secs),
+                        text = "%02d:%02d • ${webRtcState.connectionState} • ${webRtcState.transportMode}".format(mins, secs),
                         style = MaterialTheme.typography.labelSmall,
                         color = AquaTeal
                     )
@@ -292,7 +308,6 @@ fun ActiveCallScreen(
             }
         }
 
-        // Persistent Live Screen Sharing Indicator
         if (screenShareState.active || dualPeerStreamEnabled) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
@@ -332,6 +347,7 @@ fun ActiveCallScreen(
                             }
                             IconButton(onClick = {
                                 ScreenShareForegroundService.sendAction(context, ScreenShareForegroundService.ACTION_STOP)
+                                onStopWebRtcScreenShare()
                                 onUpdateScreenShare(false, dualPeerStreamEnabled)
                             }) {
                                 Icon(Icons.Default.StopScreenShare, contentDescription = "Stop sharing", tint = CoralRose)
@@ -342,7 +358,6 @@ fun ActiveCallScreen(
             }
         }
 
-        // Dual Screen Layout & Bandwidth Selector Bar
         if (screenShareState.active || dualPeerStreamEnabled) {
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -373,24 +388,9 @@ fun ActiveCallScreen(
                         label = { Text("Remote Assist") }
                     )
                 }
-                item {
-                    FilterChip(
-                        selected = call.bandwidthMode == "LOW",
-                        onClick = {
-                            val nextBw = when (call.bandwidthMode) {
-                                "AUTO" -> "LOW"
-                                "LOW" -> "HD"
-                                else -> "AUTO"
-                            }
-                            onUpdateLayoutAndBandwidth(call.dualLayout, nextBw)
-                        },
-                        label = { Text("BW: ${call.bandwidthMode}") }
-                    )
-                }
             }
         }
 
-        // Main Stage: Dual Screen / Single Screen / Camera Video / Audio Avatar
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -399,6 +399,9 @@ fun ActiveCallScreen(
                 .background(Color(0xFF121728))
                 .border(1.dp, Color(0xFF283150), RoundedCornerShape(24.dp))
         ) {
+            val remoteTrack = webRtcState.remoteVideoTrack
+            val localTrack = webRtcState.localVideoTrack
+
             if (screenShareState.active || dualPeerStreamEnabled) {
                 when (call.dualLayout) {
                     "SPLIT" -> {
@@ -407,7 +410,7 @@ fun ActiveCallScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             ScreenStreamPane(
-                                label = "You • ${if (screenShareState.active) "Live Screen" else "Tap Share Screen"}",
+                                label = "You • ${if (screenShareState.active) "Live Screen" else "Tap Share"}",
                                 isActive = screenShareState.active,
                                 isPaused = screenShareState.paused,
                                 bitmap = screenShareState.latestBitmap,
@@ -415,8 +418,10 @@ fun ActiveCallScreen(
                                 modifier = Modifier.weight(1f).fillMaxWidth()
                             )
                             if (dualPeerStreamEnabled) {
-                                PeerScreenStreamPane(
-                                    label = "Participant Screen Stream",
+                                PeerWebRtcStreamPane(
+                                    label = "Peer Stream (${webRtcState.transportMode})",
+                                    remoteTrack = remoteTrack,
+                                    eglBase = eglBase,
                                     isPaused = dualPeerPaused,
                                     onTogglePause = { dualPeerPaused = !dualPeerPaused },
                                     modifier = Modifier.weight(1f).fillMaxWidth()
@@ -436,8 +441,10 @@ fun ActiveCallScreen(
                                     modifier = Modifier.fillMaxSize()
                                 )
                             } else {
-                                PeerScreenStreamPane(
-                                    label = "Participant Screen (Primary)",
+                                PeerWebRtcStreamPane(
+                                    label = "Partner Screen (${webRtcState.transportMode})",
+                                    remoteTrack = remoteTrack,
+                                    eglBase = eglBase,
                                     isPaused = dualPeerPaused,
                                     onTogglePause = { dualPeerPaused = !dualPeerPaused },
                                     modifier = Modifier.fillMaxSize()
@@ -470,7 +477,7 @@ fun ActiveCallScreen(
                             }
                         }
                     }
-                    else -> { // FULL_SWITCH
+                    else -> {
                         Box(modifier = Modifier.fillMaxSize().padding(8.dp)) {
                             if (fullSwitchShowMine) {
                                 ScreenStreamPane(
@@ -482,8 +489,10 @@ fun ActiveCallScreen(
                                     modifier = Modifier.fillMaxSize()
                                 )
                             } else {
-                                PeerScreenStreamPane(
-                                    label = "Full Screen: Participant Device",
+                                PeerWebRtcStreamPane(
+                                    label = "Full Screen: Partner Device",
+                                    remoteTrack = remoteTrack,
+                                    eglBase = eglBase,
                                     isPaused = dualPeerPaused,
                                     onTogglePause = { dualPeerPaused = !dualPeerPaused },
                                     modifier = Modifier.fillMaxSize()
@@ -491,9 +500,7 @@ fun ActiveCallScreen(
                             }
                             Button(
                                 onClick = { fullSwitchShowMine = !fullSwitchShowMine },
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(12.dp)
+                                modifier = Modifier.align(Alignment.TopEnd).padding(12.dp)
                             ) {
                                 Icon(Icons.Default.SwapHoriz, contentDescription = null)
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -502,32 +509,48 @@ fun ActiveCallScreen(
                         }
                     }
                 }
-            } else if (cameraOn && hasCameraPerm) {
-                CameraXPreviewPane(
-                    useFrontCamera = useFrontCamera,
+            } else if (remoteTrack != null) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    WebRtcVideoView(
+                        track = remoteTrack,
+                        eglBase = eglBase,
+                        mirror = false,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (localTrack != null && cameraOn) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(12.dp)
+                                .size(width = 110.dp, height = 160.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .border(1.5.dp, AquaTeal, RoundedCornerShape(14.dp))
+                        ) {
+                            WebRtcVideoView(
+                                track = localTrack,
+                                eglBase = eglBase,
+                                mirror = webRtcState.isFrontCamera,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                }
+            } else if (localTrack != null && cameraOn) {
+                WebRtcVideoView(
+                    track = localTrack,
+                    eglBase = eglBase,
+                    mirror = webRtcState.isFrontCamera,
                     modifier = Modifier.fillMaxSize()
                 )
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(14.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black.copy(alpha = 0.55f))
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        text = "HD Video Active • ${call.memberUids.size} in room",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = EmeraldLive
-                    )
-                }
+            } else if (cameraOn && hasCameraPerm) {
+                CameraXPreviewPane(useFrontCamera = useFrontCamera, modifier = Modifier.fillMaxSize())
             } else {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         PresenceAvatar(call.title, "#6366F1", true, 96.dp)
                         Text(call.title, style = MaterialTheme.typography.headlineMedium, color = Color.White)
                         Text(
-                            text = if (call.callType == "VOICE") "Encrypted Voice Channel" else "Camera Off • Tap Share Screen or Camera",
+                            text = "${webRtcState.connectionState} • ${webRtcState.transportMode}",
                             style = MaterialTheme.typography.bodySmall,
                             color = AquaTeal
                         )
@@ -535,7 +558,6 @@ fun ActiveCallScreen(
                 }
             }
 
-            // Guided Remote Assistance Annotation Canvas Overlay
             if (remoteAssistMode) {
                 Canvas(
                     modifier = Modifier
@@ -569,7 +591,6 @@ fun ActiveCallScreen(
                             )
                         }
                 ) {
-                    // Render synced annotations
                     annotations.takeLast(8).forEach { ann ->
                         val pts = ann.pointsEncoded.split(";").mapNotNull { token ->
                             val xy = token.split(",")
@@ -591,24 +612,17 @@ fun ActiveCallScreen(
                         }
                     }
                     pointerNormalized?.let { p ->
-                        drawCircle(
-                            color = AquaTeal,
-                            radius = 18f,
-                            center = Offset(p.x * size.width, p.y * size.height)
-                        )
+                        drawCircle(color = AquaTeal, radius = 18f, center = Offset(p.x * size.width, p.y * size.height))
                     }
                     if (localDragPoints.size >= 2) {
                         val path = Path().apply {
                             moveTo(localDragPoints.first().x * size.width, localDragPoints.first().y * size.height)
-                            localDragPoints.drop(1).forEach {
-                                lineTo(it.x * size.width, it.y * size.height)
-                            }
+                            localDragPoints.drop(1).forEach { lineTo(it.x * size.width, it.y * size.height) }
                         }
                         drawPath(path, color = AmberGold, style = Stroke(width = 7f))
                     }
                 }
 
-                // Step-by-step Remote Assistance instruction bar
                 val latestStep = annotations.lastOrNull { it.instruction.isNotBlank() }
                 Column(
                     modifier = Modifier
@@ -648,7 +662,6 @@ fun ActiveCallScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Secondary Audio & Collaboration Row
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceEvenly,
@@ -660,7 +673,13 @@ fun ActiveCallScreen(
                     AudioRoute.EARPIECE -> AudioRoute.BLUETOOTH
                     AudioRoute.BLUETOOTH -> AudioRoute.SPEAKER
                 }
-                hardwareManager.setAudioRoute(next, micMuted)
+                if (next == AudioRoute.BLUETOOTH && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    bluetoothPermLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                } else {
+                    hardwareManager.setAudioRoute(next, micMuted)
+                }
             }) {
                 Icon(
                     imageVector = when (audioRoute) {
@@ -672,7 +691,10 @@ fun ActiveCallScreen(
                     tint = AquaTeal
                 )
             }
-            IconButton(onClick = { useFrontCamera = !useFrontCamera }) {
+            IconButton(onClick = {
+                useFrontCamera = !useFrontCamera
+                onSwitchCamera()
+            }) {
                 Icon(Icons.Default.Cameraswitch, contentDescription = "Switch camera", tint = Color.White)
             }
             IconButton(onClick = onOpenWatchRoom) {
@@ -683,7 +705,6 @@ fun ActiveCallScreen(
             }
         }
 
-        // Primary Call Controls Bar
         Surface(
             shape = RoundedCornerShape(24.dp),
             color = Color(0xFF171D30),
@@ -703,13 +724,17 @@ fun ActiveCallScreen(
                     onClick = {
                         micMuted = !micMuted
                         hardwareManager.setMuted(micMuted)
+                        onSetMicMuted(micMuted)
                     }
                 )
                 CallControlCircle(
                     icon = if (cameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff,
                     label = "Camera",
                     active = cameraOn,
-                    onClick = { cameraOn = !cameraOn }
+                    onClick = {
+                        cameraOn = !cameraOn
+                        onSetVideoEnabled(cameraOn)
+                    }
                 )
                 CallControlCircle(
                     icon = if (screenShareState.active) Icons.Default.StopScreenShare else Icons.Default.ScreenShare,
@@ -719,6 +744,7 @@ fun ActiveCallScreen(
                     onClick = {
                         if (screenShareState.active) {
                             ScreenShareForegroundService.sendAction(context, ScreenShareForegroundService.ACTION_STOP)
+                            onStopWebRtcScreenShare()
                             onUpdateScreenShare(false, dualPeerStreamEnabled)
                         } else {
                             showScreenShareConsent = true
@@ -729,6 +755,7 @@ fun ActiveCallScreen(
                     onClick = {
                         if (screenShareState.active) {
                             ScreenShareForegroundService.sendAction(context, ScreenShareForegroundService.ACTION_STOP)
+                            onStopWebRtcScreenShare()
                         }
                         onEndCall(elapsedSeconds)
                     },
@@ -745,6 +772,37 @@ fun ActiveCallScreen(
             }
         }
     }
+}
+
+@Composable
+private fun WebRtcVideoView(
+    track: VideoTrack,
+    eglBase: EglBase,
+    mirror: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val renderer = remember {
+        SurfaceViewRenderer(context).apply {
+            init(eglBase.eglBaseContext, null)
+            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+            setEnableHardwareScaler(true)
+            setMirror(mirror)
+        }
+    }
+
+    DisposableEffect(track) {
+        track.addSink(renderer)
+        onDispose {
+            try {
+                track.removeSink(renderer)
+                renderer.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    AndroidView(factory = { renderer }, modifier = modifier)
 }
 
 @Composable
@@ -784,9 +842,7 @@ private fun ScreenStreamPane(
             Surface(
                 shape = RoundedCornerShape(8.dp),
                 color = Color.Black.copy(alpha = 0.65f),
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(8.dp)
+                modifier = Modifier.align(Alignment.TopStart).padding(8.dp)
             ) {
                 Text(
                     text = label,
@@ -800,8 +856,10 @@ private fun ScreenStreamPane(
 }
 
 @Composable
-private fun PeerScreenStreamPane(
+private fun PeerWebRtcStreamPane(
     label: String,
+    remoteTrack: VideoTrack?,
+    eglBase: EglBase,
     isPaused: Boolean,
     onTogglePause: () -> Unit,
     modifier: Modifier = Modifier
@@ -813,28 +871,30 @@ private fun PeerScreenStreamPane(
         modifier = modifier
     ) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Default.Devices, contentDescription = null, tint = AquaTeal, modifier = Modifier.size(34.dp))
-                Text(
-                    text = if (isPaused) "Partner Stream Paused" else "Awaiting Peer WebRTC Screen Frame",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = Color.White
+            if (remoteTrack != null && !isPaused) {
+                WebRtcVideoView(
+                    track = remoteTrack,
+                    eglBase = eglBase,
+                    mirror = false,
+                    modifier = Modifier.fillMaxSize()
                 )
-                Text(
-                    text = "Signaling active via Firestore SDP/ICE • Independent stream controls",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.White.copy(alpha = 0.7f)
-                )
-                TextButton(onClick = onTogglePause) {
-                    Text(if (isPaused) "Resume View" else "Pause Partner View", color = AquaTeal)
+            } else {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Default.Devices, contentDescription = null, tint = AquaTeal, modifier = Modifier.size(34.dp))
+                    Text(
+                        text = if (isPaused) "Partner Stream Paused" else "Waiting for Partner WebRTC Video / Screen Track",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Color.White
+                    )
+                    TextButton(onClick = onTogglePause) {
+                        Text(if (isPaused) "Resume View" else "Pause Partner View", color = AquaTeal)
+                    }
                 }
             }
             Surface(
                 shape = RoundedCornerShape(8.dp),
                 color = Color.Black.copy(alpha = 0.65f),
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(8.dp)
+                modifier = Modifier.align(Alignment.TopStart).padding(8.dp)
             ) {
                 Text(
                     text = label,
@@ -872,15 +932,11 @@ private fun CameraXPreviewPane(
                 cameraProvider.unbindAll()
                 cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview)
             } catch (_: Exception) {
-                // Camera unavailable on device/emulator
             }
         }, ContextCompat.getMainExecutor(context))
     }
 
-    AndroidView(
-        factory = { previewView },
-        modifier = modifier
-    )
+    AndroidView(factory = { previewView }, modifier = modifier)
 }
 
 @Composable

@@ -21,8 +21,8 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.DonutLarge
@@ -53,7 +53,7 @@ enum class TogetherTab(
     val icon: ImageVector,
     val tag: String
 ) {
-    AI_CHAT(R.string.nav_ai_chat, Icons.Default.AutoAwesome, "nav_ai_chat"),
+    CHAT(R.string.nav_chat, Icons.Default.ChatBubble, "nav_chat"),
     CALLS(R.string.nav_calls, Icons.Default.Call, "nav_calls"),
     TOGETHER(R.string.nav_together, Icons.Default.Devices, "nav_together"),
     STATUS(R.string.nav_status, Icons.Default.DonutLarge, "nav_status"),
@@ -90,7 +90,7 @@ fun TogetherBottomBar(
                     .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Left Group: AI Chat + Calls
+                // Left Group: Chat + Call
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.36f),
@@ -106,9 +106,9 @@ fun TogetherBottomBar(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         SideNavItem(
-                            tab = TogetherTab.AI_CHAT,
-                            selected = currentTab == TogetherTab.AI_CHAT,
-                            onClick = { onSelectTab(TogetherTab.AI_CHAT) },
+                            tab = TogetherTab.CHAT,
+                            selected = currentTab == TogetherTab.CHAT,
+                            onClick = { onSelectTab(TogetherTab.CHAT) },
                             modifier = Modifier.weight(1f)
                         )
                         SideNavItem(

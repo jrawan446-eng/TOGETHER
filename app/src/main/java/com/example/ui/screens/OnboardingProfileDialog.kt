@@ -1,12 +1,14 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -15,6 +17,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -22,7 +25,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -39,37 +41,38 @@ import androidx.compose.ui.unit.dp
 import com.example.core.CountryCodes
 import com.example.model.UserPrivate
 import com.example.ui.components.CountryCodePickerDialog
-import com.example.ui.theme.AquaTeal
-import com.example.ui.theme.EmeraldLive
 
+/**
+ * Zero-OTP profile editor dialog for updating local display name, @username,
+ * phone number + country code, bio, profile photo URI, and phone discoverability.
+ */
 @Composable
 fun ProfileRegistrationDialog(
     initialProfile: UserPrivate?,
-    googleDisplayName: String,
-    isDismissible: Boolean,
+    isDismissible: Boolean = true,
     onSave: (
         displayName: String,
         username: String,
         countryCode: String,
         phoneNumber: String,
-        phoneVerified: Boolean,
         statusText: String,
-        discoverableByPhone: Boolean
+        discoverableByPhone: Boolean,
+        photoUri: String?
     ) -> Unit,
     onDismiss: () -> Unit
 ) {
     var displayName by remember(initialProfile) {
-        mutableStateOf(initialProfile?.displayName?.ifBlank { googleDisplayName } ?: googleDisplayName.ifBlank { "Together User" })
+        mutableStateOf(initialProfile?.displayName?.ifBlank { "Together User" } ?: "Together User")
     }
     var username by remember(initialProfile) {
         mutableStateOf(initialProfile?.username.orEmpty())
     }
     var countryCode by remember(initialProfile) {
-        mutableStateOf(initialProfile?.countryCode?.ifBlank { "+1" } ?: "+1")
+        mutableStateOf(initialProfile?.countryCode?.ifBlank { "+92" } ?: "+92")
     }
     var countryFlag by remember(initialProfile) {
-        val matched = CountryCodes.all.firstOrNull { it.dialCode == (initialProfile?.countryCode ?: "+1") }
-        mutableStateOf(matched?.flag ?: "🇺🇸")
+        val matched = CountryCodes.all.firstOrNull { it.dialCode == (initialProfile?.countryCode ?: "+92") }
+        mutableStateOf(matched?.flag ?: "🇵🇰")
     }
     var phoneNumber by remember(initialProfile) {
         mutableStateOf(initialProfile?.phoneNumber.orEmpty())
@@ -80,11 +83,17 @@ fun ProfileRegistrationDialog(
     var discoverableByPhone by remember(initialProfile) {
         mutableStateOf(initialProfile?.discoverableByPhone ?: true)
     }
+    var photoUri by remember(initialProfile) {
+        mutableStateOf(initialProfile?.photoUri)
+    }
     var showCountryPicker by remember { mutableStateOf(false) }
-    var otpStepActive by remember { mutableStateOf(false) }
-    var otpInput by remember { mutableStateOf("") }
-    var generatedCode by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    val photoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) photoUri = uri.toString()
+    }
 
     if (showCountryPicker) {
         CountryCodePickerDialog(
@@ -100,9 +109,7 @@ fun ProfileRegistrationDialog(
     AlertDialog(
         onDismissRequest = { if (isDismissible) onDismiss() },
         title = {
-            Text(
-                if (initialProfile == null) "Complete Global Profile" else "Edit Profile & Phone"
-            )
+            Text(if (initialProfile == null) "Create Profile" else "Edit Profile & Identity")
         },
         text = {
             Column(
@@ -112,14 +119,25 @@ fun ProfileRegistrationDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "Register your international phone number and @username so contacts worldwide can find and connect with you.",
+                    text = "Profile data stays stored locally on your device. Only your @username, SHA-256 phone hash, and E2EE public key are shared for P2P discovery.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
+                OutlinedButton(
+                    onClick = {
+                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Image, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(if (photoUri != null) "Change Profile Photo (Selected)" else "Choose Profile Photo")
+                }
+
                 OutlinedTextField(
                     value = displayName,
-                    onValueChange = { displayName = it },
+                    onValueChange = { displayName = it.take(48) },
                     label = { Text("Display Name") },
                     singleLine = true,
                     modifier = Modifier
@@ -129,8 +147,8 @@ fun ProfileRegistrationDialog(
 
                 OutlinedTextField(
                     value = username,
-                    onValueChange = { username = it.lowercase().filter { ch -> ch.isLetterOrDigit() || ch == '_' } },
-                    label = { Text("Username (e.g. alex_studio)") },
+                    onValueChange = { username = it.lowercase().filter { ch -> ch.isLetterOrDigit() || ch == '_' }.take(24) },
+                    label = { Text("Username") },
                     prefix = { Text("@") },
                     singleLine = true,
                     modifier = Modifier
@@ -156,7 +174,7 @@ fun ProfileRegistrationDialog(
                     OutlinedTextField(
                         value = phoneNumber,
                         onValueChange = { phoneNumber = it.filter { ch -> ch.isDigit() }.take(15) },
-                        label = { Text("Mobile Number") },
+                        label = { Text("Phone Number") },
                         leadingIcon = { Icon(Icons.Default.Phone, contentDescription = null) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                         singleLine = true,
@@ -166,39 +184,10 @@ fun ProfileRegistrationDialog(
                     )
                 }
 
-                if (otpStepActive) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = AquaTeal.copy(alpha = 0.12f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = "Verification Check (Demo OTP: $generatedCode — configure SMS provider in Firebase Auth for live carrier SMS)",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = AquaTeal
-                            )
-                            OutlinedTextField(
-                                value = otpInput,
-                                onValueChange = { otpInput = it.filter { ch -> ch.isDigit() }.take(6) },
-                                label = { Text("Enter 6-digit code") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                singleLine = true,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("profile_otp_input")
-                            )
-                        }
-                    }
-                }
-
                 OutlinedTextField(
                     value = statusText,
                     onValueChange = { statusText = it.take(140) },
-                    label = { Text("Personal Status") },
+                    label = { Text("Bio / Status") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -213,7 +202,7 @@ fun ProfileRegistrationDialog(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Discoverable by Phone", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            "Stored as a SHA-256 hash; raw number stays private.",
+                            "Hashed via SHA-256; raw number never uploaded.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -237,8 +226,8 @@ fun ProfileRegistrationDialog(
             Button(
                 onClick = {
                     val digits = CountryCodes.normalizeDigits(phoneNumber)
-                    if (displayName.isBlank()) {
-                        errorMsg = "Display name is required."
+                    if (displayName.trim().length < 2) {
+                        errorMsg = "Display name must be at least 2 characters."
                         return@Button
                     }
                     if (username.length < 3) {
@@ -246,34 +235,24 @@ fun ProfileRegistrationDialog(
                         return@Button
                     }
                     if (digits.length < 7) {
-                        errorMsg = "Enter a valid international phone number (at least 7 digits)."
-                        return@Button
-                    }
-                    if (!otpStepActive && initialProfile?.e164Phone != CountryCodes.toE164(countryCode, digits)) {
-                        generatedCode = (100000..999999).random().toString()
-                        otpStepActive = true
-                        errorMsg = null
-                        return@Button
-                    }
-                    if (otpStepActive && otpInput != generatedCode) {
-                        errorMsg = "Please enter the 6-digit verification code shown above."
+                        errorMsg = "Enter a valid phone number (at least 7 digits)."
                         return@Button
                     }
                     onSave(
-                        displayName,
+                        displayName.trim(),
                         username,
                         countryCode,
                         digits,
-                        true,
-                        statusText,
-                        discoverableByPhone
+                        statusText.trim(),
+                        discoverableByPhone,
+                        photoUri
                     )
                 },
                 modifier = Modifier.testTag("save_profile_button")
             ) {
                 Icon(Icons.Default.CheckCircle, contentDescription = null)
                 Spacer(modifier = Modifier.width(6.dp))
-                Text(if (otpStepActive) "Verify & Save" else "Continue")
+                Text("Save")
             }
         },
         dismissButton = {

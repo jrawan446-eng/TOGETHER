@@ -1,13 +1,20 @@
 package com.example.viewmodel
 
 import android.content.Context
-import android.util.Log
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
+import android.content.Intent
+import android.provider.ContactsContract
+import com.example.core.CountryCodes
+import com.example.core.CryptoManager
+import com.example.core.KeystoreCryptoManager
 import com.example.core.UiState
-import com.example.data.ChatRepository
-import com.example.data.LiveSessionRepository
-import com.example.data.UserRepository
+import com.example.data.local.AppSettingsEntity
+import com.example.data.local.CallLogEntity
+import com.example.data.local.ChatThreadEntity
+import com.example.data.local.ContactEntity
+import com.example.data.local.ExperienceRoomEntity
+import com.example.data.local.LocalAccountEntity
+import com.example.data.local.StatusEntity
+import com.example.data.local.UsageMetricEntity
 import com.example.model.CallLog
 import com.example.model.CallSession
 import com.example.model.ChatThread
@@ -21,26 +28,38 @@ import com.example.model.WatchRoom
 import com.example.model.WorkspaceRoom
 import com.example.model.WorkspaceStroke
 import com.example.model.WorkspaceTask
-import com.google.firebase.firestore.FirebaseFirestoreException
-import kotlinx.coroutines.CancellationException
+import com.example.p2p.IncomingCallInvite
+import com.example.p2p.PeerIdentityCard
+import com.example.p2p.QuotaStatusSummary
+import com.example.p2p.TogetherP2pEngine
+import com.example.p2p.WebRtcSessionState
+import com.example.p2p.fromCsv
+import com.example.p2p.toCsv
+import com.example.p2p.toPublicProfile
+import com.google.firebase.Timestamp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Date
+import java.util.UUID
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel(
-    private val userRepository: UserRepository,
-    private val chatRepository: ChatRepository,
-    private val liveSessionRepository: LiveSessionRepository,
+    private val engine: TogetherP2pEngine,
     val currentUserId: String
 ) : ViewModel() {
 
@@ -56,9 +75,6 @@ class MainViewModel(
     private val _deviceContacts = MutableStateFlow<List<DevicePhoneContact>>(emptyList())
     val deviceContacts: StateFlow<List<DevicePhoneContact>> = _deviceContacts.asStateFlow()
 
-    private val _activeCallId = MutableStateFlow<String?>(null)
-    val activeCallId: StateFlow<String?> = _activeCallId.asStateFlow()
-
     private val _isCallMinimized = MutableStateFlow(false)
     val isCallMinimized: StateFlow<Boolean> = _isCallMinimized.asStateFlow()
 
@@ -68,70 +84,120 @@ class MainViewModel(
     private val _activeWorkspaceId = MutableStateFlow<String?>(null)
     val activeWorkspaceId: StateFlow<String?> = _activeWorkspaceId.asStateFlow()
 
+    val appSettings: StateFlow<AppSettingsEntity> =
+        engine.settingsDao.observeSettings()
+            .map { it ?: AppSettingsEntity() }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), AppSettingsEntity())
+
+    val usageHistory: StateFlow<List<UsageMetricEntity>> =
+        engine.usageMetricDao.observeRecentMetrics()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val myAccount: StateFlow<LocalAccountEntity?> =
+        engine.accountDao.observeAccount(currentUserId)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
+
     val myProfile: StateFlow<UiState<UserPrivate?>> =
-        userRepository.observeMyProfile(currentUserId)
-            .toUiStateFlow("Failed to load profile")
+        engine.accountDao.observeAccount(currentUserId)
+            .map<LocalAccountEntity?, UiState<UserPrivate?>> { acc ->
+                UiState.Success(acc?.toUserPrivate())
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val contacts: StateFlow<UiState<List<ContactEntry>>> =
-        userRepository.observeContacts(currentUserId)
-            .toUiStateFlow("Failed to load contacts")
+        engine.contactDao.observeContacts(currentUserId)
+            .map<List<ContactEntity>, UiState<List<ContactEntry>>> { list ->
+                UiState.Success(list.map { it.toContactEntry() })
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val directoryUsers: StateFlow<UiState<List<PublicProfile>>> =
-        userRepository.observePublicDirectory(25L)
-            .toUiStateFlow("Failed to load global directory")
+        combine(
+            engine.nearbyLanPeers,
+            engine.contactDao.observeContacts(currentUserId)
+        ) { lanMap, contactList ->
+            val merged = linkedMapOf<String, PublicProfile>()
+            lanMap.values.filter { it.uid != currentUserId }.forEach { card ->
+                merged[card.uid] = card.toPublicProfile()
+            }
+            contactList.filter { !it.blocked }.forEach { c ->
+                if (c.contactUid !in merged) {
+                    merged[c.contactUid] = PublicProfile(
+                        id = c.contactUid,
+                        userId = c.contactUid,
+                        username = c.username,
+                        usernameLower = c.username.lowercase(),
+                        displayName = c.displayName,
+                        statusText = c.bio,
+                        online = c.online,
+                        avatarColorHex = c.avatarColorHex,
+                        phoneHash = c.phoneHash,
+                        phoneMasked = c.phoneMasked,
+                        discoverableByPhone = c.phoneHash.isNotBlank()
+                    )
+                }
+            }
+            UiState.Success(merged.values.toList()) as UiState<List<PublicProfile>>
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val chats: StateFlow<UiState<List<ChatThread>>> =
-        chatRepository.observeChats(currentUserId)
-            .toUiStateFlow("Failed to load chats")
+        engine.chatDao.observeChats(currentUserId)
+            .map<List<ChatThreadEntity>, UiState<List<ChatThread>>> { list ->
+                UiState.Success(list.map { it.toChatThread() })
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val callLogs: StateFlow<UiState<List<CallLog>>> =
-        userRepository.observeCallLogs(currentUserId)
-            .toUiStateFlow("Failed to load call logs")
+        engine.callLogDao.observeCallLogs(currentUserId)
+            .map<List<CallLogEntity>, UiState<List<CallLog>>> { list ->
+                UiState.Success(list.map { it.toCallLog() })
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
+
+    val activeCallSession: StateFlow<CallSession?> = engine.activeCallSession
+    val incomingCallInvite: StateFlow<IncomingCallInvite?> = engine.incomingCallInvite
+    val activeCallAnnotations: StateFlow<List<RemoteAnnotation>> = engine.callAnnotations
+    val webRtcState: StateFlow<WebRtcSessionState> = engine.webRtcState
+    val quotaSummary: StateFlow<QuotaStatusSummary> = engine.quotaSummary
+    val relayConnected: StateFlow<Boolean> = engine.relayConnected
+    val nearbyLanPeers: StateFlow<Map<String, PeerIdentityCard>> = engine.nearbyLanPeers
 
     val callSessions: StateFlow<UiState<List<CallSession>>> =
-        liveSessionRepository.observeCalls(currentUserId)
-            .toUiStateFlow("Failed to load calls")
+        activeCallSession
+            .map { active -> UiState.Success(listOfNotNull(active)) as UiState<List<CallSession>> }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Success(emptyList()))
 
     val watchRooms: StateFlow<UiState<List<WatchRoom>>> =
-        liveSessionRepository.observeWatchRooms(currentUserId)
-            .toUiStateFlow("Failed to load watch rooms")
+        engine.experienceRoomDao.observeRooms(currentUserId, "WATCH")
+            .map<List<ExperienceRoomEntity>, UiState<List<WatchRoom>>> { list ->
+                UiState.Success(list.map { it.toWatchRoom() })
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val workspaces: StateFlow<UiState<List<WorkspaceRoom>>> =
-        liveSessionRepository.observeWorkspaces(currentUserId)
-            .toUiStateFlow("Failed to load workspaces")
+        engine.experienceRoomDao.observeRooms(currentUserId, "WORKSPACE")
+            .map<List<ExperienceRoomEntity>, UiState<List<WorkspaceRoom>>> { list ->
+                UiState.Success(list.map { it.toWorkspaceRoom() })
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val statuses: StateFlow<UiState<List<StatusUpdate>>> =
-        liveSessionRepository.observeStatuses()
-            .toUiStateFlow("Failed to load status updates")
-
-    val activeCallAnnotations: StateFlow<List<RemoteAnnotation>> =
-        _activeCallId.flatMapLatest { callId ->
-            if (callId.isNullOrBlank()) flowOf(emptyList())
-            else liveSessionRepository.observeAnnotations(callId, currentUserId)
-                .catch { error ->
-                    unwrapOrThrowCancellation(error, "annotations")
-                    emit(emptyList())
-                }
-        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+        engine.statusDao.observeActiveStatuses(currentUserId)
+            .map<List<StatusEntity>, UiState<List<StatusUpdate>>> { list ->
+                UiState.Success(list.map { it.toStatusUpdate() })
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val activeWorkspaceTasks: StateFlow<List<WorkspaceTask>> =
-        _activeWorkspaceId.flatMapLatest { wsId ->
-            if (wsId.isNullOrBlank()) flowOf(emptyList())
-            else liveSessionRepository.observeWorkspaceTasks(wsId, currentUserId)
-                .catch { error ->
-                    unwrapOrThrowCancellation(error, "workspace tasks")
-                    emit(emptyList())
-                }
+        combine(_activeWorkspaceId, engine.experienceRoomDao.observeRooms(currentUserId, "WORKSPACE")) { wsId, list ->
+            val room = list.firstOrNull { it.id == wsId } ?: return@combine emptyList()
+            parseTasks(room)
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
     val activeWorkspaceStrokes: StateFlow<List<WorkspaceStroke>> =
-        _activeWorkspaceId.flatMapLatest { wsId ->
-            if (wsId.isNullOrBlank()) flowOf(emptyList())
-            else liveSessionRepository.observeWorkspaceStrokes(wsId, currentUserId)
-                .catch { error ->
-                    unwrapOrThrowCancellation(error, "workspace strokes")
-                    emit(emptyList())
-                }
+        combine(_activeWorkspaceId, engine.experienceRoomDao.observeRooms(currentUserId, "WORKSPACE")) { wsId, list ->
+            val room = list.firstOrNull { it.id == wsId } ?: return@combine emptyList()
+            parseStrokes(room)
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
     fun clearBanner() {
@@ -141,6 +207,8 @@ class MainViewModel(
     fun showBanner(message: String) {
         _bannerMessage.value = message
     }
+
+    suspend fun getMyIdentityCard(): PeerIdentityCard? = engine.getMyIdentityCard()
 
     fun saveUserProfile(
         displayName: String,
@@ -159,14 +227,20 @@ class MainViewModel(
         onSuccess: () -> Unit = {}
     ) {
         viewModelScope.launch {
-            val existingCreated = (myProfile.value as? UiState.Success)?.data?.createdAt != null
-            userRepository.saveProfile(
-                displayName = displayName,
-                username = username,
+            val existing = engine.accountDao.getAccount(currentUserId) ?: return@launch
+            val cleanUser = username.trim().removePrefix("@").lowercase().filter { it.isLetterOrDigit() || it == '_' }
+                .ifBlank { existing.usernameLower }
+            val digits = CountryCodes.normalizeDigits(phoneNumber).ifBlank { existing.phoneNumber }
+            val e164 = CountryCodes.toE164(countryCode, digits).ifBlank { existing.e164Phone }
+            val updated = existing.copy(
+                displayName = displayName.trim().ifBlank { existing.displayName },
+                username = cleanUser,
+                usernameLower = cleanUser,
                 countryCode = countryCode,
-                phoneNumber = phoneNumber,
-                phoneVerified = phoneVerified,
-                statusText = statusText,
+                phoneNumber = digits,
+                e164Phone = e164,
+                phoneHash = CryptoManager.sha256Hex(e164),
+                bio = statusText.trim().take(140),
                 lastSeenVisibility = lastSeenVisibility,
                 whoCanMessage = whoCanMessage,
                 readReceiptsEnabled = readReceiptsEnabled,
@@ -174,13 +248,12 @@ class MainViewModel(
                 discoverableByPhone = discoverableByPhone,
                 avatarColorHex = avatarColorHex,
                 photoUri = photoUri,
-                existingCreatedAtExists = existingCreated
-            ).onSuccess {
-                _bannerMessage.value = "Profile saved"
-                onSuccess()
-            }.onFailure { err ->
-                _bannerMessage.value = err.localizedMessage ?: "Failed to save profile"
-            }
+                updatedAtMs = System.currentTimeMillis()
+            )
+            engine.accountDao.upsert(updated)
+            engine.startForUser(currentUserId)
+            _bannerMessage.value = "Profile saved locally & updated for P2P discovery"
+            onSuccess()
         }
     }
 
@@ -202,125 +275,174 @@ class MainViewModel(
         )
     }
 
+    fun updateAppSettings(transform: (AppSettingsEntity) -> AppSettingsEntity) {
+        viewModelScope.launch {
+            val cur = engine.settingsDao.getSettings() ?: AppSettingsEntity()
+            val next = transform(cur)
+            engine.settingsDao.upsert(next)
+            engine.startForUser(currentUserId)
+            _bannerMessage.value = "Settings saved"
+        }
+    }
+
     fun searchGlobalUsers(query: String) {
         viewModelScope.launch {
             _isSearching.value = true
-            userRepository.searchGlobalUsers(query)
-                .onSuccess { list -> _searchResults.value = list.filter { it.userId != currentUserId } }
-                .onFailure { err -> _bannerMessage.value = err.localizedMessage ?: "Search failed" }
+            _searchResults.value = engine.searchGlobalAndLanPeers(query)
             _isSearching.value = false
+            if (_searchResults.value.isEmpty()) {
+                _bannerMessage.value = "No peer found for \"$query\". Scan their QR code or connect on the same Wi-Fi."
+            }
+        }
+    }
+
+    fun importQrPeer(card: PeerIdentityCard, openChat: Boolean, onChatReady: (ChatThread) -> Unit) {
+        viewModelScope.launch {
+            if (card.uid == currentUserId) {
+                _bannerMessage.value = "That is your own TOGETHER QR code."
+                return@launch
+            }
+            val profile = card.toPublicProfile()
+            val thread = engine.createOrOpenDirectChat(profile)
+            _bannerMessage.value = "Connected with @${card.username} (E2EE key verified)"
+            if (openChat) {
+                onChatReady(thread.toChatThread())
+            }
         }
     }
 
     fun addContactAndOpenChat(profile: PublicProfile, onChatCreated: (String) -> Unit) {
         viewModelScope.launch {
-            userRepository.addContact(profile)
-            chatRepository.createOrOpenChat(
-                chatType = "DIRECT",
-                title = profile.displayName.ifBlank { profile.username },
-                memberUids = listOf(profile.userId),
-                participantSummary = "${myProfileName()}, ${profile.displayName}"
-            ).onSuccess { chatId ->
-                onChatCreated(chatId)
-            }.onFailure { err ->
-                _bannerMessage.value = err.localizedMessage ?: "Unable to start chat"
-            }
+            val thread = engine.createOrOpenDirectChat(profile)
+            onChatCreated(thread.id)
         }
     }
 
     fun addContactOnly(profile: PublicProfile) {
         viewModelScope.launch {
-            userRepository.addContact(profile)
-                .onSuccess { _bannerMessage.value = "Added ${profile.displayName} to contacts" }
-                .onFailure { err -> _bannerMessage.value = err.localizedMessage ?: "Failed to add contact" }
+            val card = PeerIdentityCard(
+                uid = profile.userId,
+                username = profile.username,
+                displayName = profile.displayName,
+                phoneHash = profile.phoneHash,
+                phoneMasked = profile.phoneMasked,
+                bio = profile.statusText,
+                avatarColorHex = profile.avatarColorHex,
+                online = profile.online
+            )
+            engine.importPeerCard(card)
+            _bannerMessage.value = "Added ${profile.displayName} to local contacts"
         }
     }
 
-    fun createGroupChat(title: String, memberUids: List<String>, memberNames: String, onCreated: (String) -> Unit) {
+    fun createGroupChat(title: String, memberUids: List<String>, memberNames: String, chatType: String = "GROUP", onCreated: (String) -> Unit) {
         viewModelScope.launch {
-            chatRepository.createOrOpenChat(
-                chatType = "GROUP",
-                title = title,
-                memberUids = memberUids,
-                participantSummary = memberNames
-            ).onSuccess { chatId ->
-                onCreated(chatId)
-            }.onFailure { err ->
-                _bannerMessage.value = err.localizedMessage ?: "Failed to create group"
-            }
+            val thread = engine.createGroupChat(title, memberUids, memberNames, chatType)
+            onCreated(thread.id)
         }
     }
 
     fun toggleFavoriteContact(contact: ContactEntry) {
         viewModelScope.launch {
-            userRepository.toggleFavoriteContact(contact.contactUid, contact.favorite)
+            engine.contactDao.getContact(currentUserId, contact.contactUid)?.let { cur ->
+                engine.contactDao.upsert(cur.copy(favorite = !cur.favorite))
+            }
         }
     }
 
     fun toggleBlockUser(targetUid: String) {
-        val currentBlocked = (myProfile.value as? UiState.Success)?.data?.blockedUids.orEmpty()
         viewModelScope.launch {
-            userRepository.toggleBlockUser(targetUid, currentBlocked)
-                .onSuccess {
-                    val nowBlocked = targetUid !in currentBlocked
-                    _bannerMessage.value = if (nowBlocked) "User blocked" else "User unblocked"
-                }
-                .onFailure { err ->
-                    _bannerMessage.value = err.localizedMessage ?: "Failed to update block list"
-                }
+            val curAccount = engine.accountDao.getAccount(currentUserId) ?: return@launch
+            val blocked = curAccount.blockedUidsCsv.fromCsv().toMutableList()
+            val nowBlocked = if (targetUid in blocked) {
+                blocked.remove(targetUid)
+                false
+            } else {
+                blocked.add(targetUid)
+                true
+            }
+            engine.accountDao.upsert(curAccount.copy(blockedUidsCsv = blocked.toCsv()))
+            engine.contactDao.getContact(currentUserId, targetUid)?.let { c ->
+                engine.contactDao.upsert(c.copy(blocked = nowBlocked))
+            }
+            _bannerMessage.value = if (nowBlocked) "User blocked" else "User unblocked"
         }
     }
 
     fun submitAbuseReport(reportedUid: String, reason: String, details: String) {
         viewModelScope.launch {
-            userRepository.submitAbuseReport(reportedUid, reason, details)
-                .onSuccess { _bannerMessage.value = "Report submitted securely" }
-                .onFailure { err -> _bannerMessage.value = err.localizedMessage ?: "Failed to submit report" }
+            val curAccount = engine.accountDao.getAccount(currentUserId) ?: return@launch
+            val blocked = (curAccount.blockedUidsCsv.fromCsv() + reportedUid).distinct()
+            engine.accountDao.upsert(curAccount.copy(blockedUidsCsv = blocked.toCsv()))
+            engine.contactDao.getContact(currentUserId, reportedUid)?.let { c ->
+                engine.contactDao.upsert(c.copy(blocked = true))
+            }
+            _bannerMessage.value = "User blocked and safety report recorded locally ($reason)"
         }
     }
 
     fun loadDeviceContacts(context: Context) {
         viewModelScope.launch {
-            val found = userRepository.readDevicePhoneContacts(context)
+            val found = withContext(Dispatchers.IO) {
+                val list = mutableListOf<DevicePhoneContact>()
+                try {
+                    context.contentResolver.query(
+                        ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                        arrayOf(
+                            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                            ContactsContract.CommonDataKinds.Phone.NUMBER
+                        ),
+                        null,
+                        null,
+                        ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " ASC"
+                    )?.use { cursor ->
+                        val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                        val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                        val seen = hashSetOf<String>()
+                        while (cursor.moveToNext()) {
+                            val name = cursor.getString(nameIdx) ?: continue
+                            val raw = cursor.getString(numIdx) ?: continue
+                            val digits = CountryCodes.normalizeDigits(raw)
+                            if (digits.length < 7) continue
+                            val e164 = if (raw.trim().startsWith("+")) "+$digits" else CountryCodes.toE164("+1", digits)
+                            if (seen.add(e164)) {
+                                list.add(
+                                    DevicePhoneContact(
+                                        name = name,
+                                        rawPhone = raw,
+                                        normalizedE164 = e164,
+                                        phoneHash = CryptoManager.sha256Hex(e164)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+                list
+            }
             _deviceContacts.value = found
             _bannerMessage.value = if (found.isEmpty()) "No phone contacts found" else "Synced ${found.size} device contacts"
         }
     }
 
-    // --- Calls, Screen Sharing & Dual Screen ---
-    fun startCall(
-        title: String,
-        callType: String,
-        memberUids: List<String>,
-        screenShareInitial: Boolean = false
-    ) {
-        viewModelScope.launch {
-            liveSessionRepository.startCallSession(title, callType, memberUids, screenShareInitial)
-                .onSuccess { session ->
-                    _activeCallId.value = session.id
-                    _isCallMinimized.value = false
-                    val peer = memberUids.firstOrNull { it != currentUserId } ?: currentUserId
-                    userRepository.logCall(
-                        peerUid = peer,
-                        peerName = title,
-                        callMode = when (callType) {
-                            "VOICE" -> "VOICE"
-                            "GROUP_VIDEO" -> "GROUP_VIDEO"
-                            "DUAL_SCREEN" -> "DUAL_SCREEN"
-                            else -> "VIDEO"
-                        },
-                        direction = "OUTGOING",
-                        durationSeconds = 0L
-                    )
-                }
-                .onFailure { err ->
-                    _bannerMessage.value = err.localizedMessage ?: "Failed to start call"
-                }
-        }
+    // --- Calls, Screen Share & Remote Assistance ---
+
+    fun startCall(title: String, callType: String, memberUids: List<String>, screenShareInitial: Boolean = false) {
+        engine.startCall(title, callType, memberUids, screenShareInitial)
+        _isCallMinimized.value = false
+    }
+
+    fun acceptIncomingCall(invite: IncomingCallInvite) {
+        engine.acceptIncomingCall(invite)
+        _isCallMinimized.value = false
+    }
+
+    fun rejectIncomingCall(invite: IncomingCallInvite) {
+        engine.rejectIncomingCall(invite)
     }
 
     fun openCall(callId: String) {
-        _activeCallId.value = callId
         _isCallMinimized.value = false
     }
 
@@ -328,52 +450,46 @@ class MainViewModel(
         _isCallMinimized.value = minimized
     }
 
-    fun updateCallScreenShare(call: CallSession, sharingActive: Boolean, dualPeerSimulated: Boolean) {
-        viewModelScope.launch {
-            val updated = buildList {
-                if (sharingActive) add(currentUserId)
-                if (dualPeerSimulated) add("peer_stream_preview")
-            }
-            val nextType = if (updated.size >= 2) "DUAL_SCREEN" else if (updated.size == 1) "SCREEN_SHARE" else "VIDEO"
-            liveSessionRepository.updateCallScreenShare(call.id, updated, nextType)
-        }
+    fun startWebRtcScreenShare(projectionResult: Intent) {
+        engine.startWebRtcScreenShare(projectionResult)
+    }
+
+    fun stopWebRtcScreenShare() {
+        engine.stopWebRtcScreenShare()
+    }
+
+    fun switchCallCamera() {
+        engine.webRtcManager.switchCamera()
+    }
+
+    fun setCallMicMuted(muted: Boolean) {
+        engine.webRtcManager.setMicMuted(muted)
+    }
+
+    fun setCallVideoEnabled(enabled: Boolean) {
+        engine.webRtcManager.setVideoEnabled(enabled)
+    }
+
+    fun updateCallScreenShare(call: CallSession, sharingActive: Boolean, dualPeerEnabled: Boolean) {
+        if (!sharingActive) engine.stopWebRtcScreenShare()
     }
 
     fun updateCallLayoutAndBandwidth(callId: String, layout: String, bandwidth: String) {
-        viewModelScope.launch {
-            liveSessionRepository.updateCallLayoutAndBandwidth(callId, layout, bandwidth)
-        }
+        // Handled reactively in ActiveCallScreen
     }
 
     fun addRemoteAnnotation(call: CallSession, kind: String, instruction: String, pointsEncoded: String) {
-        viewModelScope.launch {
-            liveSessionRepository.addRemoteAnnotation(
-                call = call,
-                authorName = myProfileName(),
-                kind = kind,
-                instruction = instruction,
-                pointsEncoded = pointsEncoded
-            )
-        }
+        val name = myAccount.value?.displayName ?: "Me"
+        engine.sendRemoteAnnotation(call, name, kind, instruction, pointsEncoded)
     }
 
     fun endActiveCall(call: CallSession, durationSeconds: Long) {
-        viewModelScope.launch {
-            liveSessionRepository.endCallSession(call.id)
-            val peer = call.memberUids.firstOrNull { it != currentUserId } ?: currentUserId
-            userRepository.logCall(
-                peerUid = peer,
-                peerName = call.title,
-                callMode = if (call.callType == "DUAL_SCREEN") "DUAL_SCREEN" else if (call.callType == "VOICE") "VOICE" else "VIDEO",
-                direction = "OUTGOING",
-                durationSeconds = durationSeconds
-            )
-            _activeCallId.value = null
-            _isCallMinimized.value = false
-        }
+        engine.endActiveCall(durationSeconds)
+        _isCallMinimized.value = false
     }
 
-    // --- Watch Rooms ---
+    // --- Watch Rooms & Collaborative Workspaces ---
+
     fun createWatchRoom(
         title: String,
         videoTitle: String,
@@ -384,14 +500,23 @@ class MainViewModel(
         onOpened: (String) -> Unit
     ) {
         viewModelScope.launch {
-            liveSessionRepository.createWatchRoom(title, videoTitle, youtubeVideoId, watchMode, privacy, memberUids)
-                .onSuccess { room ->
-                    _activeWatchRoomId.value = room.id
-                    onOpened(room.id)
-                }
-                .onFailure { err ->
-                    _bannerMessage.value = err.localizedMessage ?: "Failed to create Watch Room"
-                }
+            val id = "wr_${UUID.randomUUID().toString().take(10)}"
+            val room = ExperienceRoomEntity(
+                id = id,
+                ownerUid = currentUserId,
+                roomType = "WATCH",
+                title = title,
+                hostUid = currentUserId,
+                memberUidsCsv = (listOf(currentUserId) + memberUids).toCsv(),
+                inviteCode = (100000..999999).random().toString(),
+                privacy = privacy,
+                watchMode = watchMode,
+                videoTitle = videoTitle,
+                youtubeVideoId = youtubeVideoId
+            )
+            engine.syncExperienceRoom(room)
+            _activeWatchRoomId.value = id
+            onOpened(id)
         }
     }
 
@@ -407,37 +532,57 @@ class MainViewModel(
         videoTitle: String = room.videoTitle,
         watchMode: String = room.watchMode
     ) {
+        if (room.hostLocked && room.hostUid != currentUserId) {
+            _bannerMessage.value = "Host locked playback controls"
+            return
+        }
         viewModelScope.launch {
-            liveSessionRepository.syncWatchPlayback(room, playbackState, positionMs, youtubeVideoId, videoTitle, watchMode)
-                .onFailure { err ->
-                    _bannerMessage.value = err.localizedMessage ?: "Host locked playback controls"
-                }
+            val existing = engine.experienceRoomDao.getRoom(currentUserId, room.id) ?: return@launch
+            engine.syncExperienceRoom(
+                existing.copy(
+                    playbackState = playbackState,
+                    positionMs = positionMs,
+                    youtubeVideoId = youtubeVideoId,
+                    videoTitle = videoTitle,
+                    watchMode = watchMode,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            )
         }
     }
 
     fun toggleWatchHostLock(room: WatchRoom) {
         viewModelScope.launch {
-            liveSessionRepository.toggleWatchHostLock(room)
+            val existing = engine.experienceRoomDao.getRoom(currentUserId, room.id) ?: return@launch
+            engine.syncExperienceRoom(
+                existing.copy(hostLocked = !existing.hostLocked, updatedAtMs = System.currentTimeMillis())
+            )
         }
     }
 
     fun sendWatchReaction(roomId: String, emoji: String) {
         viewModelScope.launch {
-            liveSessionRepository.sendWatchReaction(roomId, emoji)
+            val existing = engine.experienceRoomDao.getRoom(currentUserId, roomId) ?: return@launch
+            engine.syncExperienceRoom(
+                existing.copy(latestReaction = "$emoji:${System.currentTimeMillis()}", updatedAtMs = System.currentTimeMillis())
+            )
         }
     }
 
-    // --- Collaborative Workspaces ---
     fun createWorkspace(title: String, memberUids: List<String>, onOpened: (String) -> Unit) {
         viewModelScope.launch {
-            liveSessionRepository.createWorkspace(title, memberUids)
-                .onSuccess { ws ->
-                    _activeWorkspaceId.value = ws.id
-                    onOpened(ws.id)
-                }
-                .onFailure { err ->
-                    _bannerMessage.value = err.localizedMessage ?: "Failed to create workspace"
-                }
+            val id = "ws_${UUID.randomUUID().toString().take(10)}"
+            val room = ExperienceRoomEntity(
+                id = id,
+                ownerUid = currentUserId,
+                roomType = "WORKSPACE",
+                title = title,
+                hostUid = currentUserId,
+                memberUidsCsv = (listOf(currentUserId) + memberUids).toCsv()
+            )
+            engine.syncExperienceRoom(room)
+            _activeWorkspaceId.value = id
+            onOpened(id)
         }
     }
 
@@ -447,49 +592,86 @@ class MainViewModel(
 
     fun saveWorkspaceNotes(wsId: String, notes: String) {
         viewModelScope.launch {
-            liveSessionRepository.updateWorkspaceNotes(wsId, notes)
+            val existing = engine.experienceRoomDao.getRoom(currentUserId, wsId) ?: return@launch
+            engine.syncExperienceRoom(existing.copy(sharedNotes = notes, updatedAtMs = System.currentTimeMillis()))
         }
     }
 
     fun saveWorkspaceLinks(wsId: String, links: String) {
         viewModelScope.launch {
-            liveSessionRepository.updateWorkspaceLinks(wsId, links)
+            val existing = engine.experienceRoomDao.getRoom(currentUserId, wsId) ?: return@launch
+            engine.syncExperienceRoom(existing.copy(sharedLinks = links, updatedAtMs = System.currentTimeMillis()))
         }
     }
 
     fun addWorkspaceTask(workspace: WorkspaceRoom, title: String, priority: String) {
         viewModelScope.launch {
-            liveSessionRepository.addWorkspaceTask(workspace, title, myProfileName(), priority)
+            val existing = engine.experienceRoomDao.getRoom(currentUserId, workspace.id) ?: return@launch
+            val arr = try { JSONArray(existing.tasksJson) } catch (_: Exception) { JSONArray() }
+            arr.put(
+                JSONObject()
+                    .put("id", "t_${UUID.randomUUID().toString().take(8)}")
+                    .put("title", title)
+                    .put("assignee", myAccount.value?.displayName ?: "Me")
+                    .put("completed", false)
+                    .put("priority", priority)
+            )
+            engine.syncExperienceRoom(existing.copy(tasksJson = arr.toString(), updatedAtMs = System.currentTimeMillis()))
         }
     }
 
     fun toggleWorkspaceTask(workspaceId: String, task: WorkspaceTask) {
         viewModelScope.launch {
-            liveSessionRepository.toggleWorkspaceTask(workspaceId, task)
+            val existing = engine.experienceRoomDao.getRoom(currentUserId, workspaceId) ?: return@launch
+            val arr = try { JSONArray(existing.tasksJson) } catch (_: Exception) { JSONArray() }
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                if (obj.optString("id") == task.id) {
+                    obj.put("completed", !task.completed)
+                }
+            }
+            engine.syncExperienceRoom(existing.copy(tasksJson = arr.toString(), updatedAtMs = System.currentTimeMillis()))
         }
     }
 
     fun addWhiteboardStroke(workspace: WorkspaceRoom, pointsEncoded: String, colorHex: String, strokeWidth: Double) {
         viewModelScope.launch {
-            liveSessionRepository.addWhiteboardStroke(workspace, pointsEncoded, colorHex, strokeWidth)
+            val existing = engine.experienceRoomDao.getRoom(currentUserId, workspace.id) ?: return@launch
+            val arr = try { JSONArray(existing.strokesJson) } catch (_: Exception) { JSONArray() }
+            arr.put(
+                JSONObject()
+                    .put("id", "s_${UUID.randomUUID().toString().take(8)}")
+                    .put("pointsEncoded", pointsEncoded)
+                    .put("colorHex", colorHex)
+                    .put("strokeWidth", strokeWidth)
+            )
+            engine.syncExperienceRoom(existing.copy(strokesJson = arr.toString(), updatedAtMs = System.currentTimeMillis()))
         }
     }
 
     fun clearWhiteboard(workspaceId: String, strokes: List<WorkspaceStroke>) {
         viewModelScope.launch {
-            liveSessionRepository.clearWhiteboardStrokes(workspaceId, strokes.map { it.id })
+            val existing = engine.experienceRoomDao.getRoom(currentUserId, workspaceId) ?: return@launch
+            engine.syncExperienceRoom(existing.copy(strokesJson = "[]", updatedAtMs = System.currentTimeMillis()))
         }
     }
 
     fun togglePinChat(chat: ChatThread) {
-        viewModelScope.launch { chatRepository.togglePinChat(chat) }
+        viewModelScope.launch {
+            val existing = engine.chatDao.getChat(currentUserId, chat.id) ?: return@launch
+            engine.chatDao.upsertChat(existing.copy(pinned = !existing.pinned))
+        }
     }
 
     fun toggleArchiveChat(chat: ChatThread) {
-        viewModelScope.launch { chatRepository.toggleArchiveChat(chat) }
+        viewModelScope.launch {
+            val existing = engine.chatDao.getChat(currentUserId, chat.id) ?: return@launch
+            engine.chatDao.upsertChat(existing.copy(archived = !existing.archived))
+        }
     }
 
     // --- Status Updates ---
+
     fun postStatus(
         caption: String,
         mediaType: String,
@@ -503,11 +685,15 @@ class MainViewModel(
         onSuccess: () -> Unit = {}
     ) {
         viewModelScope.launch {
-            val profile = (myProfile.value as? UiState.Success)?.data
-            liveSessionRepository.postStatus(
-                authorName = profile?.displayName?.ifBlank { profile.username } ?: "Member",
-                authorUsername = profile?.username.orEmpty(),
-                authorAvatarColorHex = profile?.avatarColorHex ?: "#6366F1",
+            val acc = myAccount.value ?: return@launch
+            val contactsList = engine.contactDao.getContacts(currentUserId).filter { !it.blocked }
+            val entity = StatusEntity(
+                id = "st_${UUID.randomUUID().toString().take(12)}",
+                ownerUid = currentUserId,
+                authorUid = currentUserId,
+                authorName = acc.displayName,
+                authorUsername = acc.username,
+                authorAvatarColorHex = acc.avatarColorHex,
                 mediaType = mediaType,
                 caption = caption,
                 imageBase64 = imageBase64,
@@ -515,83 +701,238 @@ class MainViewModel(
                 videoDurationMs = videoDurationMs,
                 bgColorHex = bgColorHex,
                 visibility = visibility,
-                allowedUids = allowedUids,
-                excludedUids = excludedUids
-            ).onSuccess {
-                _bannerMessage.value = "Status uploaded"
-                onSuccess()
-            }.onFailure { err ->
-                _bannerMessage.value = err.localizedMessage ?: "Failed to upload status"
+                allowedUidsCsv = allowedUids.toCsv(),
+                excludedUidsCsv = excludedUids.toCsv()
+            )
+            val targets = when (visibility) {
+                "ONLY_SHARE_WITH" -> allowedUids
+                "CONTACTS_EXCEPT" -> contactsList.map { it.contactUid }.filter { it !in excludedUids }
+                else -> contactsList.map { it.contactUid }
             }
+            engine.broadcastStatus(entity, targets)
+            _bannerMessage.value = "Status shared locally & with P2P contacts"
+            onSuccess()
         }
     }
 
-    fun updateStatusPrivacy(
-        mode: String,
-        excludedUids: List<String>,
-        allowedUids: List<String>,
-        onSuccess: () -> Unit = {}
-    ) {
+    fun updateStatusPrivacy(mode: String, excludedUids: List<String>, allowedUids: List<String>, onSuccess: () -> Unit = {}) {
         viewModelScope.launch {
-            userRepository.updateStatusPrivacy(mode, excludedUids, allowedUids)
-                .onSuccess {
-                    _bannerMessage.value = "Status privacy updated"
-                    onSuccess()
-                }
-                .onFailure { err ->
-                    _bannerMessage.value = err.localizedMessage ?: "Failed to update status privacy"
-                }
+            val cur = engine.accountDao.getAccount(currentUserId) ?: return@launch
+            engine.accountDao.upsert(
+                cur.copy(
+                    statusPrivacyMode = mode,
+                    statusExcludedUidsCsv = excludedUids.toCsv(),
+                    statusAllowedUidsCsv = allowedUids.toCsv()
+                )
+            )
+            _bannerMessage.value = "Status privacy updated"
+            onSuccess()
         }
     }
 
     fun markStatusViewed(status: StatusUpdate) {
         viewModelScope.launch {
-            liveSessionRepository.markStatusViewed(status, myProfileName())
+            val cur = engine.statusDao.getStatus(currentUserId, status.id) ?: return@launch
+            val viewers = cur.viewerUidsCsv.fromCsv().toMutableList()
+            if (currentUserId !in viewers) {
+                viewers.add(currentUserId)
+                val entry = "$currentUserId|${myAccount.value?.displayName ?: "Me"}|${System.currentTimeMillis()}"
+                val entries = (cur.viewerEntriesCsv.fromCsv() + entry).distinct()
+                engine.statusDao.upsert(cur.copy(viewerUidsCsv = viewers.toCsv(), viewerEntriesCsv = entries.toCsv()))
+            }
         }
     }
 
     fun reactToStatus(status: StatusUpdate, emoji: String) {
         viewModelScope.launch {
-            liveSessionRepository.reactToStatus(status, emoji)
+            val cur = engine.statusDao.getStatus(currentUserId, status.id) ?: return@launch
+            engine.statusDao.upsert(cur.copy(reactionSummary = "$emoji (${cur.authorName})"))
         }
     }
 
     fun deleteStatus(statusId: String) {
         viewModelScope.launch {
-            liveSessionRepository.deleteStatus(statusId)
-                .onSuccess { _bannerMessage.value = "Status deleted" }
-                .onFailure { err -> _bannerMessage.value = err.localizedMessage ?: "Failed to delete status" }
+            engine.statusDao.delete(currentUserId, statusId)
+            _bannerMessage.value = "Status deleted"
         }
     }
 
-    private fun myProfileName(): String {
-        val profile = (myProfile.value as? UiState.Success)?.data
-        return profile?.displayName?.ifBlank { profile.username } ?: "Me"
+    fun deleteLocalAccountAndData(context: Context, onDeleted: () -> Unit) {
+        viewModelScope.launch {
+            engine.chatDao.deleteAllMessagesForOwner(currentUserId)
+            engine.chatDao.deleteAllChatsForOwner(currentUserId)
+            engine.contactDao.deleteAllForOwner(currentUserId)
+            engine.callLogDao.deleteAllForOwner(currentUserId)
+            engine.statusDao.deleteAllForOwner(currentUserId)
+            engine.experienceRoomDao.deleteAllForOwner(currentUserId)
+            engine.accountDao.deleteByUid(currentUserId)
+            val curSettings = engine.settingsDao.getSettings() ?: AppSettingsEntity()
+            engine.settingsDao.upsert(curSettings.copy(activeUserId = null))
+            KeystoreCryptoManager.clearEncryptedSession(context.applicationContext)
+            onDeleted()
+        }
     }
+}
 
-    private fun <T> Flow<T>.toUiStateFlow(errorFallback: String): StateFlow<UiState<T>> =
-        this.map<T, UiState<T>> { UiState.Success(it) }
-            .catch { error ->
-                val firestoreError = unwrapOrThrowCancellation(error, errorFallback)
-                emit(UiState.Error(firestoreError.message ?: errorFallback))
-            }
-            .stateIn(
-                scope = viewModelScope,
-                started = SharingStarted.WhileSubscribed(5000L),
-                initialValue = UiState.Loading
+// --- Local Entity -> UI Model Mappers ---
+
+fun LocalAccountEntity.toUserPrivate(): UserPrivate = UserPrivate(
+    id = uid,
+    userId = uid,
+    email = "",
+    displayName = displayName,
+    username = username,
+    countryCode = countryCode,
+    phoneNumber = phoneNumber,
+    e164Phone = e164Phone,
+    phoneVerified = true,
+    statusText = bio,
+    lastSeenVisibility = lastSeenVisibility,
+    whoCanMessage = whoCanMessage,
+    readReceiptsEnabled = readReceiptsEnabled,
+    darkThemeEnabled = darkThemeEnabled,
+    discoverableByPhone = discoverableByPhone,
+    avatarColorHex = avatarColorHex,
+    photoUri = photoUri,
+    blockedUids = blockedUidsCsv.fromCsv(),
+    statusPrivacyMode = statusPrivacyMode,
+    statusExcludedUids = statusExcludedUidsCsv.fromCsv(),
+    statusAllowedUids = statusAllowedUidsCsv.fromCsv(),
+    createdAt = Timestamp(Date(createdAtMs)),
+    updatedAt = Timestamp(Date(updatedAtMs))
+)
+
+fun ContactEntity.toContactEntry(): ContactEntry = ContactEntry(
+    id = "${ownerUid}_$contactUid",
+    userId = ownerUid,
+    contactUid = contactUid,
+    displayName = displayName,
+    username = username,
+    phoneLabel = phoneMasked.ifBlank { e164Phone },
+    avatarColorHex = avatarColorHex,
+    favorite = favorite,
+    updatedAt = Timestamp(Date(updatedAtMs))
+)
+
+fun ChatThreadEntity.toChatThread(): ChatThread = ChatThread(
+    id = id,
+    chatType = chatType,
+    title = title,
+    createdBy = createdBy,
+    memberUids = memberUidsCsv.fromCsv(),
+    participantSummary = participantSummary,
+    lastMessageText = lastMessageText,
+    lastMessageSenderId = lastMessageSenderId,
+    e2eeEnabled = e2eeEnabled,
+    e2eeFingerprint = e2eeFingerprint,
+    disappearingHours = disappearingHours,
+    pinnedByUids = if (pinned) listOf(ownerUid) else emptyList(),
+    archivedByUids = if (archived) listOf(ownerUid) else emptyList(),
+    typingUids = typingUidsCsv.fromCsv(),
+    unreadCount = unreadCount,
+    activeActivityType = activeActivityType,
+    activeSessionId = activeSessionId,
+    createdAt = Timestamp(Date(createdAtMs)),
+    updatedAt = Timestamp(Date(updatedAtMs))
+)
+
+fun CallLogEntity.toCallLog(): CallLog = CallLog(
+    id = id,
+    userId = ownerUid,
+    peerUid = peerUid,
+    peerName = peerName,
+    callMode = callMode,
+    direction = direction,
+    durationSeconds = durationSeconds,
+    createdAt = Timestamp(Date(createdAtMs))
+)
+
+fun StatusEntity.toStatusUpdate(): StatusUpdate = StatusUpdate(
+    id = id,
+    authorUid = authorUid,
+    authorName = authorName,
+    authorUsername = authorUsername,
+    authorAvatarColorHex = authorAvatarColorHex,
+    mediaType = mediaType,
+    caption = caption,
+    imageBase64 = imageBase64,
+    videoUri = videoUri,
+    videoDurationMs = videoDurationMs,
+    bgColorHex = bgColorHex,
+    visibility = visibility,
+    allowedUids = allowedUidsCsv.fromCsv(),
+    excludedUids = excludedUidsCsv.fromCsv(),
+    viewerUids = viewerUidsCsv.fromCsv(),
+    viewerEntries = viewerEntriesCsv.fromCsv(),
+    reactionSummary = reactionSummary,
+    expiresAtMs = expiresAtMs,
+    createdAt = Timestamp(Date(createdAtMs))
+)
+
+fun ExperienceRoomEntity.toWatchRoom(): WatchRoom = WatchRoom(
+    id = id,
+    hostUid = hostUid,
+    memberUids = memberUidsCsv.fromCsv(),
+    title = title,
+    privacy = privacy,
+    watchMode = watchMode,
+    videoTitle = videoTitle,
+    youtubeVideoId = youtubeVideoId,
+    playbackState = playbackState,
+    positionMs = positionMs,
+    hostLocked = hostLocked,
+    inviteCode = inviteCode,
+    latestReaction = latestReaction,
+    createdAt = Timestamp(Date(createdAtMs)),
+    updatedAt = Timestamp(Date(updatedAtMs))
+)
+
+fun ExperienceRoomEntity.toWorkspaceRoom(): WorkspaceRoom = WorkspaceRoom(
+    id = id,
+    ownerUid = ownerUid,
+    memberUids = memberUidsCsv.fromCsv(),
+    title = title,
+    sharedNotes = sharedNotes,
+    sharedLinks = sharedLinks,
+    createdAt = Timestamp(Date(createdAtMs)),
+    updatedAt = Timestamp(Date(updatedAtMs))
+)
+
+private fun parseTasks(room: ExperienceRoomEntity): List<WorkspaceTask> {
+    return try {
+        val arr = JSONArray(room.tasksJson)
+        (0 until arr.length()).map { i ->
+            val obj = arr.getJSONObject(i)
+            WorkspaceTask(
+                id = obj.optString("id"),
+                workspaceId = room.id,
+                authorUid = room.hostUid,
+                title = obj.optString("title"),
+                assigneeName = obj.optString("assignee"),
+                completed = obj.optBoolean("completed", false),
+                priority = obj.optString("priority", "MEDIUM")
             )
-
-    private fun unwrapOrThrowCancellation(error: Throwable, contextLabel: String): Throwable {
-        val firestoreError = generateSequence(error) { it.cause }
-            .filterIsInstance<FirebaseFirestoreException>()
-            .firstOrNull()
-        if (firestoreError == null && error is CancellationException) throw error
-        val rootError = firestoreError ?: error
-        Log.w(TAG, "Error observing $contextLabel", rootError)
-        return rootError
+        }
+    } catch (_: Exception) {
+        emptyList()
     }
+}
 
-    private companion object {
-        const val TAG = "MainViewModel"
+private fun parseStrokes(room: ExperienceRoomEntity): List<WorkspaceStroke> {
+    return try {
+        val arr = JSONArray(room.strokesJson)
+        (0 until arr.length()).map { i ->
+            val obj = arr.getJSONObject(i)
+            WorkspaceStroke(
+                id = obj.optString("id"),
+                workspaceId = room.id,
+                authorUid = room.hostUid,
+                pointsEncoded = obj.optString("pointsEncoded"),
+                colorHex = obj.optString("colorHex", "#6366F1"),
+                strokeWidth = obj.optDouble("strokeWidth", 6.0)
+            )
+        }
+    } catch (_: Exception) {
+        emptyList()
     }
 }

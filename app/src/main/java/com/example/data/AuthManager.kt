@@ -1,54 +1,29 @@
 package com.example.data
 
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.util.Log
-import androidx.credentials.ClearCredentialStateRequest
-import androidx.credentials.CredentialManager
-import androidx.credentials.CustomCredential
-import androidx.credentials.GetCredentialRequest
-import androidx.credentials.exceptions.GetCredentialCancellationException
-import androidx.credentials.exceptions.GetCredentialException
-import androidx.credentials.exceptions.GetCredentialUnsupportedException
-import androidx.credentials.exceptions.NoCredentialException
-import com.google.android.libraries.identity.googleid.GetGoogleIdOption
-import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
-import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
-import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+import com.example.core.CountryCodes
+import com.example.core.CryptoManager
+import com.example.core.KeystoreCryptoManager
+import com.example.data.local.AccountDao
+import com.example.data.local.AppSettingsEntity
+import com.example.data.local.LocalAccountEntity
+import com.example.data.local.SettingsDao
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.FirebaseAuthException
-import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
-import kotlinx.coroutines.withContext
+import java.util.UUID
 
 private const val TAG = "AuthManager"
 
-@SuppressLint("DiscouragedApi")
-internal fun resolveDefaultWebClientId(context: Context): String? = try {
-    val packagesToCheck = listOf(context.packageName, "com.example").distinct()
-    packagesToCheck.firstNotNullOfOrNull { pkg ->
-        val resId = context.resources.getIdentifier("default_web_client_id", "string", pkg)
-        if (resId != 0) context.getString(resId).trim().takeIf { it.isNotEmpty() } else null
-    }
-} catch (_: Exception) {
-    null
+enum class TogetherAuthMode(val label: String) {
+    TESTING("Testing Auth (Zero-OTP Device & P2P)"),
+    PRODUCTION("Production Firebase Auth")
 }
-
-internal fun isPlaceholderWebClientId(clientId: String): Boolean =
-    clientId.startsWith("000000000000-") || clientId.contains("placeholder", ignoreCase = true)
 
 tailrec fun Context?.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -56,180 +31,254 @@ tailrec fun Context?.findActivity(): Activity? = when (this) {
     else -> null
 }
 
-fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
-    val listener = FirebaseAuth.AuthStateListener { auth ->
-        trySend(auth.currentUser)
-    }
-    addAuthStateListener(listener)
-    awaitClose { removeAuthStateListener(listener) }
+fun normalizeUsernameInput(raw: String): String =
+    raw.trim().removePrefix("@").lowercase().filter { it.isLetterOrDigit() || it == '_' }
+
+fun validateRegistrationInputs(
+    displayName: String,
+    username: String,
+    countryCode: String,
+    phoneNumber: String,
+    password: String
+): String? {
+    if (displayName.trim().length < 2) return "Enter a display name (at least 2 characters)."
+    val cleanUser = normalizeUsernameInput(username)
+    if (cleanUser.length < 3) return "Username must be at least 3 letters, digits, or underscores."
+    val e164 = CountryCodes.toE164(countryCode, phoneNumber)
+    val digits = CountryCodes.normalizeDigits(phoneNumber)
+    if (digits.length < 7 || e164.isBlank()) return "Enter a valid phone number with country code."
+    if (password.length < 6) return "Password must be at least 6 characters."
+    return null
 }
 
-fun attemptAutoSignIn(
-    context: Context,
-    credentialManager: CredentialManager,
-    scope: CoroutineScope,
-    onAuthSuccess: () -> Unit,
-    onUnauthenticated: () -> Unit
+class AuthRepository(
+    private val context: Context,
+    private val accountDao: AccountDao,
+    private val settingsDao: SettingsDao
 ) {
-    if (FirebaseApp.getApps(context).isEmpty()) {
-        onUnauthenticated()
-        return
-    }
-    if (Firebase.auth.currentUser != null) {
-        onAuthSuccess()
-        return
-    }
-    val activity = context.findActivity() ?: run {
-        onUnauthenticated()
-        return
-    }
-    val clientId = resolveDefaultWebClientId(context)?.takeUnless(::isPlaceholderWebClientId) ?: run {
-        onUnauthenticated()
-        return
-    }
-    val activeCredentialManager = CredentialManager.create(activity)
-    val googleIdOption = GetGoogleIdOption.Builder()
-        .setFilterByAuthorizedAccounts(true)
-        .setServerClientId(clientId)
-        .setAutoSelectEnabled(true)
-        .build()
-    val request = GetCredentialRequest.Builder()
-        .addCredentialOption(googleIdOption)
-        .build()
-
-    scope.launch {
-        try {
-            val cred = activeCredentialManager.getCredential(activity, request).credential
-            if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-                val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
-                onAuthSuccess()
-            } else {
-                onUnauthenticated()
+    suspend fun restoreActiveSessionUid(): String? {
+        val settings = settingsDao.getSettings()
+        val settingsUid = settings?.activeUserId?.takeIf { it.isNotBlank() }
+        val keystoreUid = KeystoreCryptoManager.readEncryptedSessionUid(context)
+        val candidate = keystoreUid ?: settingsUid ?: return null
+        val account = accountDao.getAccount(candidate)
+        return if (account != null && account.activeSession) {
+            if (settings == null || settings.activeUserId != account.uid) {
+                settingsDao.upsert((settings ?: AppSettingsEntity()).copy(activeUserId = account.uid))
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            onUnauthenticated()
+            account.uid
+        } else {
+            null
         }
     }
-}
 
-fun onGoogleSignInClicked(
-    context: Context,
-    credentialManager: CredentialManager,
-    scope: CoroutineScope,
-    onAuthSuccess: () -> Unit,
-    onAuthError: (String) -> Unit,
-    onAuthCancelled: (String) -> Unit = {}
-) {
-    if (FirebaseApp.getApps(context).isEmpty()) {
-        onAuthError("Firebase is not initialized in this build. Please configure google-services.json and rebuild.")
-        return
-    }
-    val activity = context.findActivity() ?: run {
-        onAuthError("Unable to launch Google Sign-In without an Activity context.")
-        return
-    }
-    val clientId = resolveDefaultWebClientId(context) ?: run {
-        onAuthError("Google Sign-In configuration missing: default_web_client_id was not generated from google-services.json.")
-        return
-    }
-    if (isPlaceholderWebClientId(clientId)) {
-        onAuthError(
-            "This APK was built without real Firebase config (GOOGLE_SERVICES_JSON & DEBUG_KEYSTORE_BASE64). " +
-                "Add those secrets in GitHub Actions or install the APK built in AI Studio."
-        )
-        return
-    }
-
-    val activeCredentialManager = CredentialManager.create(activity)
-    val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
-    val primaryRequest = GetCredentialRequest.Builder()
-        .addCredentialOption(signInOption)
-        .build()
-
-    scope.launch {
-        try {
-            val credential = try {
-                activeCredentialManager.getCredential(activity, primaryRequest).credential
-            } catch (e: NoCredentialException) {
-                Log.w(TAG, "Primary GetSignInWithGoogleOption returned NoCredentialException, trying GoogleIdOption fallback", e)
-                val fallbackOption = GetGoogleIdOption.Builder()
-                    .setFilterByAuthorizedAccounts(false)
-                    .setServerClientId(clientId)
-                    .setAutoSelectEnabled(false)
-                    .build()
-                val fallbackRequest = GetCredentialRequest.Builder()
-                    .addCredentialOption(fallbackOption)
-                    .build()
-                activeCredentialManager.getCredential(activity, fallbackRequest).credential
-            } catch (e: GetCredentialUnsupportedException) {
-                Log.w(TAG, "GetSignInWithGoogleOption unsupported on device, trying GoogleIdOption fallback", e)
-                val fallbackOption = GetGoogleIdOption.Builder()
-                    .setFilterByAuthorizedAccounts(false)
-                    .setServerClientId(clientId)
-                    .setAutoSelectEnabled(false)
-                    .build()
-                val fallbackRequest = GetCredentialRequest.Builder()
-                    .addCredentialOption(fallbackOption)
-                    .build()
-                activeCredentialManager.getCredential(activity, fallbackRequest).credential
+    suspend fun registerAccount(
+        displayName: String,
+        username: String,
+        countryCode: String,
+        phoneNumber: String,
+        password: String,
+        bio: String,
+        photoUri: String?,
+        authMode: TogetherAuthMode
+    ): Result<LocalAccountEntity> {
+        val validationError = validateRegistrationInputs(displayName, username, countryCode, phoneNumber, password)
+        if (validationError != null) {
+            return Result.failure(IllegalArgumentException(validationError))
+        }
+        return try {
+            val cleanUser = normalizeUsernameInput(username)
+            val e164 = CountryCodes.toE164(countryCode, phoneNumber)
+            val digits = CountryCodes.normalizeDigits(phoneNumber)
+            val existingByUser = accountDao.getByUsername(cleanUser)
+            if (existingByUser != null) {
+                return Result.failure(IllegalStateException("Username @$cleanUser is already registered on this device. Switch to Login tab."))
+            }
+            val existingByPhone = accountDao.getByPhone(e164)
+            if (existingByPhone != null) {
+                return Result.failure(IllegalStateException("Phone $e164 is already registered on this device. Switch to Login tab."))
             }
 
-            if (credential is CustomCredential && credential.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-                val token = GoogleIdTokenCredential.createFrom(credential.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
-                onAuthSuccess()
-            } else {
-                onAuthError("Unexpected credential type returned by Google Sign-In (${credential.type}).")
+            if (authMode == TogetherAuthMode.PRODUCTION) {
+                val prodErr = tryProductionFirebaseSignUp(cleanUser, password)
+                if (prodErr != null) {
+                    return Result.failure(IllegalStateException(prodErr))
+                }
             }
-        } catch (e: GetCredentialCancellationException) {
-            Log.w(TAG, "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
-            val detail = e.message?.trim()?.takeIf { it.isNotEmpty() }
-            val message = if (detail != null) {
-                "Google Sign-In could not complete ($detail). Ensure a Google account is signed in on this device and the APK SHA-1 matches Firebase."
-            } else {
-                "Google Sign-In was cancelled. Tap Continue with Google to select an account."
-            }
-            onAuthCancelled(message)
+
+            val uid = KeystoreCryptoManager.deriveGlobalUserId(e164)
+            val salt = KeystoreCryptoManager.generateSaltBase64()
+            val passwordHash = KeystoreCryptoManager.hashPassword(password, salt)
+            val keyPair = KeystoreCryptoManager.generateEcdhKeyPair()
+            val encryptedPrivateKey = KeystoreCryptoManager.sealWithKeystore(keyPair.privateKeyBase64)
+            val now = System.currentTimeMillis()
+            val palette = listOf("#6366F1", "#14B8A6", "#F43F5E", "#F59E0B", "#8B5CF6", "#10B981")
+            val avatarColor = palette[(uid.hashCode() and 0x7FFFFFFF) % palette.size]
+
+            val account = LocalAccountEntity(
+                uid = uid,
+                username = cleanUser,
+                usernameLower = cleanUser,
+                displayName = displayName.trim().take(48),
+                countryCode = countryCode,
+                phoneNumber = digits,
+                e164Phone = e164,
+                phoneHash = CryptoManager.sha256Hex(e164),
+                bio = bio.trim().ifBlank { "Experiencing Together" }.take(140),
+                avatarColorHex = avatarColor,
+                photoUri = photoUri,
+                passwordHash = passwordHash,
+                passwordSalt = salt,
+                ecdhPublicKey = keyPair.publicKeyBase64,
+                ecdhPrivateKeyEnc = encryptedPrivateKey,
+                onlineStatus = true,
+                discoverableByPhone = true,
+                authMode = authMode.name,
+                activeSession = true,
+                createdAtMs = now,
+                updatedAtMs = now
+            )
+            accountDao.upsert(account)
+            val currentSettings = settingsDao.getSettings() ?: AppSettingsEntity()
+            settingsDao.upsert(currentSettings.copy(activeUserId = uid, authMode = authMode.name))
+            KeystoreCryptoManager.saveEncryptedSession(context, uid, UUID.randomUUID().toString())
+            Result.success(account)
         } catch (e: CancellationException) {
             throw e
-        } catch (e: NoCredentialException) {
-            Log.e(TAG, "No Google credentials found on device", e)
-            onAuthError("No Google account credentials available on this device. Add a Google account in Settings and try again.")
-        } catch (e: GetCredentialException) {
-            Log.e(TAG, "Credential Manager error: ${e.type} - ${e.message}", e)
-            val detail = e.message?.trim()?.takeIf { it.isNotEmpty() } ?: e.type
-            onAuthError("Google Sign-In failed ($detail). Verify Google Play Services and Firebase OAuth configuration.")
-        } catch (e: FirebaseAuthException) {
-            Log.e(TAG, "FirebaseAuth error: ${e.errorCode} - ${e.message}", e)
-            val detail = e.localizedMessage?.trim()?.takeIf { it.isNotEmpty() } ?: e.errorCode
-            onAuthError("Firebase authentication failed (${e.errorCode}): $detail")
         } catch (e: Exception) {
-            Log.e(TAG, "Google Sign-In failed", e)
-            val detail = e.localizedMessage?.trim()?.takeIf { it.isNotEmpty() }
-                ?: e.message?.trim()?.takeIf { it.isNotEmpty() }
-                ?: e::class.java.simpleName
-            onAuthError("Sign in failed: $detail")
+            Log.e(TAG, "Registration failed", e)
+            Result.failure(e)
         }
     }
-}
 
-fun signOutUser(
-    credentialManager: CredentialManager,
-    scope: CoroutineScope,
-    onSignOutComplete: () -> Unit = {}
-) {
-    scope.launch {
-        withContext(NonCancellable) {
-            try {
-                credentialManager.clearCredentialState(ClearCredentialStateRequest())
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to clear credential state: ${e.message}")
-            } finally {
+    suspend fun loginWithUsernameOrPhone(
+        identifier: String,
+        countryCode: String,
+        password: String,
+        usePhoneMode: Boolean,
+        authMode: TogetherAuthMode
+    ): Result<LocalAccountEntity> {
+        if (identifier.isBlank()) {
+            return Result.failure(IllegalArgumentException(if (usePhoneMode) "Enter your phone number." else "Enter your @username."))
+        }
+        if (password.length < 6) {
+            return Result.failure(IllegalArgumentException("Password must be at least 6 characters."))
+        }
+        return try {
+            val account = if (usePhoneMode) {
+                val e164 = CountryCodes.toE164(countryCode, identifier)
+                accountDao.getByPhone(e164)
+            } else {
+                accountDao.getByUsername(normalizeUsernameInput(identifier))
+            }
+
+            if (account == null) {
+                return Result.failure(
+                    IllegalStateException(
+                        "No local account found for this ${if (usePhoneMode) "phone number" else "@username"} on this phone. Tap Create Account to register."
+                    )
+                )
+            }
+
+            if (!KeystoreCryptoManager.verifyPassword(password, account.passwordSalt, account.passwordHash)) {
+                return Result.failure(IllegalArgumentException("Incorrect password. Please try again."))
+            }
+
+            if (authMode == TogetherAuthMode.PRODUCTION) {
+                val prodErr = tryProductionFirebaseSignIn(account.usernameLower, password)
+                if (prodErr != null) {
+                    return Result.failure(IllegalStateException(prodErr))
+                }
+            }
+
+            val updated = account.copy(
+                activeSession = true,
+                onlineStatus = true,
+                authMode = authMode.name,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            accountDao.upsert(updated)
+            val currentSettings = settingsDao.getSettings() ?: AppSettingsEntity()
+            settingsDao.upsert(currentSettings.copy(activeUserId = updated.uid, authMode = authMode.name))
+            KeystoreCryptoManager.saveEncryptedSession(context, updated.uid, UUID.randomUUID().toString())
+            Result.success(updated)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Login failed", e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun quickSwitchSavedAccount(uid: String): Result<LocalAccountEntity> {
+        return try {
+            val account = accountDao.getAccount(uid)
+                ?: return Result.failure(IllegalStateException("Account not found"))
+            val updated = account.copy(activeSession = true, onlineStatus = true, updatedAtMs = System.currentTimeMillis())
+            accountDao.upsert(updated)
+            val currentSettings = settingsDao.getSettings() ?: AppSettingsEntity()
+            settingsDao.upsert(currentSettings.copy(activeUserId = updated.uid))
+            KeystoreCryptoManager.saveEncryptedSession(context, updated.uid, UUID.randomUUID().toString())
+            Result.success(updated)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun logout(uid: String) {
+        val account = accountDao.getAccount(uid)
+        if (account != null) {
+            accountDao.upsert(account.copy(activeSession = false, onlineStatus = false))
+        }
+        val currentSettings = settingsDao.getSettings() ?: AppSettingsEntity()
+        settingsDao.upsert(currentSettings.copy(activeUserId = null))
+        KeystoreCryptoManager.clearEncryptedSession(context)
+        try {
+            if (FirebaseApp.getApps(context).isNotEmpty()) {
                 Firebase.auth.signOut()
-                onSignOutComplete()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private suspend fun tryProductionFirebaseSignUp(usernameLower: String, password: String): String? {
+        return try {
+            if (FirebaseApp.getApps(context).isEmpty()) {
+                return "Production Firebase Auth is unavailable in this build. Use Testing Auth mode."
+            }
+            val syntheticEmail = "$usernameLower@users.together.app"
+            Firebase.auth.createUserWithEmailAndPassword(syntheticEmail, password).await()
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val msg = e.localizedMessage.orEmpty()
+            if ("OPERATION_NOT_ALLOWED" in msg || "not allowed" in msg.lowercase()) {
+                "Firebase Email/Password provider is disabled in Firebase Console. Switch to Testing Auth for zero-OTP testing."
+            } else {
+                msg.ifBlank { "Production Firebase registration failed." }
+            }
+        }
+    }
+
+    private suspend fun tryProductionFirebaseSignIn(usernameLower: String, password: String): String? {
+        return try {
+            if (FirebaseApp.getApps(context).isEmpty()) {
+                return "Production Firebase Auth is unavailable in this build. Use Testing Auth mode."
+            }
+            val syntheticEmail = "$usernameLower@users.together.app"
+            Firebase.auth.signInWithEmailAndPassword(syntheticEmail, password).await()
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val msg = e.localizedMessage.orEmpty()
+            if ("OPERATION_NOT_ALLOWED" in msg || "not allowed" in msg.lowercase()) {
+                "Firebase Email/Password provider is disabled in Firebase Console. Switch to Testing Auth."
+            } else {
+                msg.ifBlank { "Production Firebase sign-in failed." }
             }
         }
     }

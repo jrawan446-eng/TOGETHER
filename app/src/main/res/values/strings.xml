@@ -1,13 +1,12 @@
 <resources>
     <string name="app_name">TOGETHER</string>
     <string name="app_tagline">Don\'t Just Connect. Experience Together.</string>
-    <string name="nav_ai_chat">AI Chat</string>
-    <string name="nav_calls">Calls</string>
-    <string name="nav_together">Together</string>
+    <string name="nav_chat">Chat</string>
+    <string name="nav_calls">Call</string>
+    <string name="nav_together">TOGETHER</string>
     <string name="nav_status">Status</string>
     <string name="nav_contacts">Contacts</string>
-    <string name="sign_in_google">Continue with Google</string>
-    <string name="sign_out">Sign Out</string>
+    <string name="sign_out">Log Out</string>
     <string name="screen_share_channel_name">Live Screen Sharing</string>
     <string name="screen_share_notification_title">TOGETHER Screen Share Active</string>
     <string name="screen_share_notification_body">Your screen is being shared securely. Tap to return or stop.</string>

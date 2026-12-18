@@ -31,11 +31,14 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -82,8 +85,11 @@ fun ContactsTabScreen(
     searchResults: List<PublicProfile>,
     isSearching: Boolean,
     deviceContacts: List<DevicePhoneContact>,
+    lanPeersCount: Int,
     currentUserId: String,
     onSearchGlobal: (String) -> Unit,
+    onOpenQrDiscovery: () -> Unit,
+    onOpenSettings: () -> Unit,
     onEditProfile: () -> Unit,
     onToggleTheme: (UserPrivate) -> Unit,
     onUpdatePrivacy: (String, String) -> Unit,
@@ -155,16 +161,35 @@ fun ContactsTabScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Contacts & Identity", style = MaterialTheme.typography.headlineLarge)
-                IconButton(
-                    onClick = onSignOut,
-                    modifier = Modifier.testTag("sign_out_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Logout,
-                        contentDescription = "Sign out",
-                        tint = CoralRose
-                    )
+                Column {
+                    Text("Contacts & Identity", style = MaterialTheme.typography.headlineLarge)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Wifi, contentDescription = null, tint = AquaTeal, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Nearby Wi-Fi LAN Peers: $lanPeersCount",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AquaTeal
+                        )
+                    }
+                }
+                Row {
+                    IconButton(onClick = onOpenQrDiscovery, modifier = Modifier.testTag("contacts_qr_button")) {
+                        Icon(Icons.Default.QrCode2, contentDescription = "QR Identity & Scanner", tint = ElectricIndigo)
+                    }
+                    IconButton(onClick = onOpenSettings, modifier = Modifier.testTag("contacts_settings_button")) {
+                        Icon(Icons.Default.Settings, contentDescription = "Settings")
+                    }
+                    IconButton(
+                        onClick = onSignOut,
+                        modifier = Modifier.testTag("sign_out_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Logout,
+                            contentDescription = "Log out",
+                            tint = CoralRose
+                        )
+                    }
                 }
             }
         }
@@ -273,7 +298,17 @@ fun ContactsTabScreen(
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onOpenQrDiscovery,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("scan_qr_button")
+                    ) {
+                        Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("QR Connect")
+                    }
                     OutlinedButton(
                         onClick = {
                             val granted = ContextCompat.checkSelfPermission(
@@ -298,7 +333,7 @@ fun ContactsTabScreen(
                                 type = "text/plain"
                                 putExtra(
                                     Intent.EXTRA_TEXT,
-                                    "Join me on TOGETHER — chat, share screens in Dual Screen Mode, watch videos, and collaborate with AI. Find me as $handle!"
+                                    "Join me on TOGETHER — P2P encrypted chat, Dual Screen Mode, and Watch Together. Find me as $handle!"
                                 )
                             }
                             context.startActivity(Intent.createChooser(shareIntent, "Invite to TOGETHER"))

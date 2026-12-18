@@ -6,24 +6,18 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.UiState
 import com.example.data.GeminiAiRepository
-import com.example.data.LiveSessionRepository
+import com.example.data.local.AppSettingsEntity
 import com.example.model.EntertainmentSuggestion
 import com.example.model.SharedAiSession
 import com.example.model.SharedAiTurn
-import com.google.firebase.firestore.FirebaseFirestoreException
+import com.example.p2p.TogetherP2pEngine
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 sealed interface AiStreamState {
     data object Idle : AiStreamState
@@ -32,15 +26,26 @@ sealed interface AiStreamState {
     data class Error(val message: String) : AiStreamState
 }
 
-@OptIn(ExperimentalCoroutinesApi::class)
 class AiAssistantViewModel(
     private val geminiRepo: GeminiAiRepository,
-    private val liveSessionRepo: LiveSessionRepository,
+    private val engine: TogetherP2pEngine,
     val currentUserId: String
 ) : ViewModel() {
 
+    private val _sessions = MutableStateFlow<List<SharedAiSession>>(emptyList())
+    val sessions: StateFlow<UiState<List<SharedAiSession>>> =
+        MutableStateFlow<UiState<List<SharedAiSession>>>(UiState.Success(emptyList())).also { state ->
+            viewModelScope.launch {
+                _sessions.collect { list -> state.value = UiState.Success(list) }
+            }
+        }
+
     private val _selectedSessionId = MutableStateFlow<String?>(null)
     val selectedSessionId: StateFlow<String?> = _selectedSessionId.asStateFlow()
+
+    private val turnsMap = MutableStateFlow<Map<String, List<SharedAiTurn>>>(emptyMap())
+    private val _turns = MutableStateFlow<List<SharedAiTurn>>(emptyList())
+    val turns: StateFlow<List<SharedAiTurn>> = _turns.asStateFlow()
 
     private val _streamState = MutableStateFlow<AiStreamState>(AiStreamState.Idle)
     val streamState: StateFlow<AiStreamState> = _streamState.asStateFlow()
@@ -54,35 +59,9 @@ class AiAssistantViewModel(
     private val _ttsEnabled = MutableStateFlow(false)
     val ttsEnabled: StateFlow<Boolean> = _ttsEnabled.asStateFlow()
 
-    val sessions: StateFlow<UiState<List<SharedAiSession>>> =
-        liveSessionRepo.observeSharedAiSessions(currentUserId)
-            .map<List<SharedAiSession>, UiState<List<SharedAiSession>>> { UiState.Success(it) }
-            .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                val rootError = firestoreError ?: error
-                Log.w("AiAssistantVM", "Error observing AI sessions", rootError)
-                emit(UiState.Error(rootError.message ?: "Failed to load AI sessions"))
-            }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
-
-    val turns: StateFlow<List<SharedAiTurn>> =
-        _selectedSessionId.flatMapLatest { sessionId ->
-            if (sessionId.isNullOrBlank()) flowOf(emptyList())
-            else liveSessionRepo.observeSharedAiTurns(sessionId, currentUserId)
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    emit(emptyList())
-                }
-        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
-
     fun selectSession(sessionId: String?) {
         _selectedSessionId.value = sessionId
+        _turns.value = turnsMap.value[sessionId].orEmpty()
         _streamState.value = AiStreamState.Idle
     }
 
@@ -102,21 +81,47 @@ class AiAssistantViewModel(
         contextConsentGranted: Boolean = false,
         onReady: (SharedAiSession) -> Unit = {}
     ) {
-        viewModelScope.launch {
-            liveSessionRepo.createSharedAiSession(title, mode, memberUids, linkedChatId, contextConsentGranted)
-                .onSuccess { session ->
-                    _selectedSessionId.value = session.id
-                    onReady(session)
-                }
-                .onFailure { err ->
-                    _streamState.value = AiStreamState.Error(err.localizedMessage ?: "Failed to create AI session")
-                }
+        val existing = _sessions.value.firstOrNull {
+            linkedChatId.isNotBlank() && it.linkedChatId == linkedChatId
         }
+        if (existing != null) {
+            selectSession(existing.id)
+            onReady(existing)
+            return
+        }
+        val session = SharedAiSession(
+            id = "ai_${UUID.randomUUID().toString().take(10)}",
+            ownerUid = currentUserId,
+            memberUids = (listOf(currentUserId) + memberUids).distinct(),
+            title = title,
+            mode = mode,
+            contextConsentGranted = contextConsentGranted,
+            linkedChatId = linkedChatId
+        )
+        _sessions.value = listOf(session) + _sessions.value
+        selectSession(session.id)
+        onReady(session)
     }
 
     fun updateSessionModeAndConsent(session: SharedAiSession, mode: String, consentGranted: Boolean) {
-        viewModelScope.launch {
-            liveSessionRepo.updateSharedAiSettings(session, mode, consentGranted)
+        _sessions.value = _sessions.value.map {
+            if (it.id == session.id) it.copy(mode = mode, contextConsentGranted = consentGranted) else it
+        }
+    }
+
+    private fun appendTurn(sessionId: String, authorName: String, role: String, text: String) {
+        val turn = SharedAiTurn(
+            id = "turn_${UUID.randomUUID().toString().take(10)}",
+            sessionId = sessionId,
+            authorUid = if (role == "model") "together_ai" else currentUserId,
+            authorName = authorName,
+            role = role,
+            text = text
+        )
+        val updated = turnsMap.value[sessionId].orEmpty() + turn
+        turnsMap.value = turnsMap.value + (sessionId to updated)
+        if (_selectedSessionId.value == sessionId) {
+            _turns.value = updated
         }
     }
 
@@ -130,15 +135,23 @@ class AiAssistantViewModel(
         if (prompt.isBlank() && _attachedImage.value == null) return
         val effectivePrompt = prompt.trim().ifBlank { "Describe and analyze this image." }
         val bitmap = _attachedImage.value
-        val existingTurns = turns.value
+        val existingTurns = _turns.value
         val contextIfConsented = if (session.contextConsentGranted) sharedChatExcerpt else null
 
         viewModelScope.launch {
+            val settings = engine.settingsDao.getSettings() ?: AppSettingsEntity()
+            if (!settings.aiEnabled || settings.aiProvider == "NONE") {
+                _streamState.value = AiStreamState.Error(
+                    "AI is disabled by default (Zero-Cost Protection). Enable Firebase AI Logic or enter a Gemini API key in Settings."
+                )
+                return@launch
+            }
             _streamState.value = AiStreamState.Loading
-            liveSessionRepo.appendSharedAiTurn(session, authorName, "user", effectivePrompt)
+            appendTurn(session.id, authorName, "user", effectivePrompt)
             try {
                 if (session.mode == "ENTERTAINMENT") {
-                    val suggestions = geminiRepo.findEntertainment(effectivePrompt)
+                    val suggestions = geminiRepo.findEntertainment(settings, effectivePrompt)
+                    engine.networkMonitor.recordAiRequest()
                     _entertainmentSuggestions.value = suggestions
                     val summaryText = buildString {
                         append("Here are ${suggestions.size} picks to watch together:\n\n")
@@ -146,40 +159,39 @@ class AiAssistantViewModel(
                             append("${idx + 1}. **${item.title}** (${item.category})\n${item.whyTogether}\n\n")
                         }
                     }.trim()
-                    liveSessionRepo.appendSharedAiTurn(session, "TOGETHER AI", "model", summaryText)
+                    appendTurn(session.id, "TOGETHER AI", "model", summaryText)
                     _streamState.value = AiStreamState.Idle
                     onModelFinished(summaryText)
                 } else {
                     val modePrefix = when (session.mode) {
-                        "TRANSLATE" -> "Translate clearly and naturally (preserving tone):\n"
-                        "BRAINSTORM" -> "Brainstorm structured, actionable ideas and next steps:\n"
+                        "TRANSLATE" -> "Translate clearly and naturally:\n"
+                        "BRAINSTORM" -> "Brainstorm structured, actionable ideas:\n"
                         else -> ""
                     }
                     val fullReply = geminiRepo.streamAssistantReply(
+                        settings = settings,
                         prompt = "$modePrefix$effectivePrompt",
                         historyTurns = existingTurns,
                         attachedImage = bitmap,
                         sharedContextExcerpt = contextIfConsented,
-                        onPartialText = { partial ->
-                            _streamState.value = AiStreamState.Streaming(partial)
-                        }
+                        onPartialText = { partial -> _streamState.value = AiStreamState.Streaming(partial) }
                     )
+                    engine.networkMonitor.recordAiRequest()
                     _attachedImage.value = null
                     if (fullReply.isNotBlank()) {
-                        liveSessionRepo.appendSharedAiTurn(session, "TOGETHER AI", "model", fullReply)
+                        appendTurn(session.id, "TOGETHER AI", "model", fullReply)
                         _streamState.value = AiStreamState.Idle
                         onModelFinished(fullReply)
                     } else {
-                        _streamState.value = AiStreamState.Error("Gemini returned an empty response.")
+                        _streamState.value = AiStreamState.Error("AI returned an empty response.")
                     }
                 }
             } catch (e: TimeoutCancellationException) {
-                Log.e("AiAssistantVM", "AI request timed out", e)
                 _streamState.value = AiStreamState.Error("AI response timed out. Please try again.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e("AiAssistantVM", "AI request failed", e)
+                Log.w("AiAssistantVM", "AI request failed", e)
                 _streamState.value = AiStreamState.Error(e.localizedMessage ?: "AI request failed.")
             }
         }
