@@ -49,6 +49,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -84,6 +85,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.core.CryptoManager
 import com.example.core.NumberPriceRange
 import com.example.core.NumberSortOption
 import com.example.core.NumberTierFilter
@@ -98,6 +100,7 @@ import com.example.data.LoginOutcome
 import com.example.data.NumberAvailabilityResult
 import com.example.data.PendingTwoFactorChallenge
 import com.example.data.TogetherNumberRepository
+import com.example.data.isValidEmailAddress
 import com.example.data.local.LocalAccountEntity
 import com.example.data.local.NumberMarketplaceEntity
 import com.example.data.local.PricingConfigEntity
@@ -145,6 +148,8 @@ fun AuthScreen(
     // Registration wizard state (Google -> Mandatory Together Number -> Username & Password)
     var regStep by remember { mutableIntStateOf(1) }
     var verifiedGoogle by remember { mutableStateOf<GoogleAuthIdentity?>(null) }
+    var regManualEmail by remember { mutableStateOf("") }
+    var regManualDisplayName by remember { mutableStateOf("") }
     var regNumberTier by remember { mutableStateOf("FREE") } // FREE or PREMIUM
     var freeSearchQuery by remember { mutableStateOf("") }
     var freeSortOption by remember { mutableStateOf(NumberSortOption.PATTERN) }
@@ -583,8 +588,51 @@ fun AuthScreen(
                                 } else {
                                     Icon(Icons.Default.Email, contentDescription = null)
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Continue with Gmail ID", style = MaterialTheme.typography.titleMedium)
+                                    Text("Continue with Google One-Tap", style = MaterialTheme.typography.titleMedium)
                                 }
+                            }
+                            Spacer(modifier = Modifier.height(12.dp))
+                            HorizontalDivider()
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = "Or login with your Gmail ID and Account Password:",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            PasswordField(
+                                value = passwordInput,
+                                onValueChange = { passwordInput = it.take(64) },
+                                visible = passwordVisible,
+                                onToggleVisible = { passwordVisible = !passwordVisible },
+                                tag = "auth_gmail_password_input"
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    errorMessage = null
+                                    isLoading = true
+                                    scope.launch {
+                                        val outcome = authRepository.authenticateWithGmailPassword(gmailInput, passwordInput)
+                                        isLoading = false
+                                        when (outcome) {
+                                            is LoginOutcome.Success -> onAuthSuccess(outcome.account.uid)
+                                            is LoginOutcome.RequiresTwoFactor -> pendingTwoFactor = outcome.challenge
+                                            is LoginOutcome.Failure -> {
+                                                errorMessage = outcome.message
+                                                if (outcome.lockedUntilMs > 0L) lockedUntilMs = outcome.lockedUntilMs
+                                            }
+                                        }
+                                    }
+                                },
+                                enabled = !isLoading && !isLocked && gmailInput.isNotBlank() && passwordInput.length >= 6,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("auth_login_gmail_password_button")
+                            ) {
+                                Text("Login with Gmail ID & Password")
                             }
                         }
 
@@ -800,6 +848,74 @@ fun AuthScreen(
                                         Spacer(modifier = Modifier.width(8.dp))
                                         Text("Sign in with Google Account", style = MaterialTheme.typography.titleMedium)
                                     }
+                                }
+
+                                Spacer(modifier = Modifier.height(14.dp))
+                                HorizontalDivider()
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    text = "Google popup cancelled or not working on this device? Register directly with your Google email:",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = regManualEmail,
+                                    onValueChange = { regManualEmail = it.trim().take(160) },
+                                    label = { Text("Your Google / Gmail ID") },
+                                    placeholder = { Text("name@gmail.com") },
+                                    leadingIcon = { Icon(Icons.Default.Email, contentDescription = null) },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth().testTag("reg_manual_email_input")
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = regManualDisplayName,
+                                    onValueChange = { regManualDisplayName = it.take(48) },
+                                    label = { Text("Your Display Name") },
+                                    leadingIcon = { Icon(Icons.Default.Person, contentDescription = null) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth().testTag("reg_manual_name_input")
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        val clean = normalizeEmailInput(regManualEmail)
+                                        if (!isValidEmailAddress(clean)) {
+                                            errorMessage = "Please enter a valid Gmail address (e.g. name@gmail.com)."
+                                            return@OutlinedButton
+                                        }
+                                        val name = regManualDisplayName.trim().ifBlank { clean.substringBefore('@').replaceFirstChar(Char::uppercase) }
+                                        val identity = GoogleAuthIdentity(
+                                            googleSub = "g_" + CryptoManager.sha256Hex("GOOGLE_EMAIL:$clean").take(20),
+                                            email = clean,
+                                            displayName = name
+                                        )
+                                        scope.launch {
+                                            val existing = authRepository.findAccountByGoogle(identity)
+                                            if (existing != null) {
+                                                errorMessage = "This Gmail account is already registered. Switching to Login."
+                                                isCreateAccount = false
+                                                selectedLoginMethod = LoginMethod.GMAIL
+                                                gmailInput = clean
+                                            } else {
+                                                errorMessage = null
+                                                verifiedGoogle = identity
+                                                regDisplayName = name
+                                                regUsername = normalizeUsernameInput(clean.substringBefore('@')).take(20)
+                                                regStep = 2
+                                            }
+                                        }
+                                    },
+                                    enabled = regManualEmail.isNotBlank(),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("reg_manual_continue_button")
+                                ) {
+                                    Text("Verify Email & Choose Together Number")
                                 }
                             }
                         }

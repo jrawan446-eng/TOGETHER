@@ -201,8 +201,8 @@ object GoogleCredentialSignInHelper {
         } catch (e: CancellationException) {
             throw e
         } catch (e: GetCredentialCancellationException) {
-            Log.w(TAG, "User cancelled Google Sign-In picker", e)
-            Result.failure(IllegalStateException("Google Sign-In was cancelled."))
+            Log.w(TAG, "User cancelled Google Sign-In picker or Play Services rejected request", e)
+            Result.failure(IllegalStateException("Google Sign-In was cancelled by system. You can enter your Google account directly below."))
         } catch (e: NoCredentialException) {
             Log.w(TAG, "No Google account available on device", e)
             Result.failure(
@@ -457,6 +457,23 @@ class AuthRepository(
             )
         }
         return finishPrimaryAuth(account, LoginMethod.GMAIL)
+    }
+
+    /**
+     * Option 1 Fallback: Login with registered Gmail address + Password.
+     * Ensures users are never locked out if Google Play Services cancels the account picker on device.
+     */
+    suspend fun authenticateWithGmailPassword(email: String, password: String): LoginOutcome {
+        val cleanEmail = normalizeEmailInput(email)
+        if (!isValidEmailAddress(cleanEmail)) {
+            return LoginOutcome.Failure("Enter a valid Gmail address.")
+        }
+        if (password.length < 6) {
+            return LoginOutcome.Failure("Password must be at least 6 characters.")
+        }
+        val account = accountDao.getByEmail(cleanEmail)
+            ?: return LoginOutcome.Failure("No TOGETHER account found for $cleanEmail. Switch to Create Account to register.")
+        return verifyPasswordAndContinue(account, password, LoginMethod.GMAIL)
     }
 
     /**
