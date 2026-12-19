@@ -3,6 +3,8 @@ package com.example.data
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
@@ -26,10 +28,12 @@ import com.example.data.local.RecoveryCodeEntity
 import com.example.data.local.SecurityDao
 import com.example.data.local.SettingsDao
 import com.example.data.local.UserSessionEntity
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
 import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
@@ -37,6 +41,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 
@@ -121,6 +126,115 @@ fun maskEmailForDisplay(email: String): String {
  * Uses `R.string.default_web_client_id` generated from `app/google-services.json`.
  */
 object GoogleCredentialSignInHelper {
+
+    private fun readSigningSha1(context: Context): String {
+        return runCatching {
+            val pm = context.packageManager
+            val pkg = context.packageName
+            val certBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val info = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
+                val signingInfo = info.signingInfo
+                val sig = if (signingInfo?.hasMultipleSigners() == true) {
+                    signingInfo.apkContentsSigners.firstOrNull()
+                } else {
+                    signingInfo?.signingCertificateHistory?.firstOrNull()
+                }
+                sig?.toByteArray()
+            } else {
+                @Suppress("DEPRECATION")
+                val info = pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES)
+                @Suppress("DEPRECATION")
+                info.signatures?.firstOrNull()?.toByteArray()
+            } ?: return@runCatching "unavailable"
+
+            MessageDigest.getInstance("SHA-1")
+                .digest(certBytes)
+                .joinToString(":") { "%02X".format(it) }
+        }.getOrDefault("unavailable")
+    }
+
+    private fun looksLikeSystemRejection(rawMessage: String): Boolean {
+        val m = rawMessage.lowercase(Locale.US)
+        return m.contains("reauth") ||
+            m.contains("16") ||
+            m.contains("10") ||
+            m.contains("developer") ||
+            m.contains("failed") ||
+            m.contains("error") ||
+            m.contains("config") ||
+            m.contains("matching") ||
+            m.contains("token") ||
+            m.contains("service")
+    }
+
+    private suspend fun exchangeCredentialResponse(
+        responseCredential: androidx.credentials.Credential,
+        expectedEmail: String?
+    ): Result<GoogleAuthIdentity> {
+        if (responseCredential !is CustomCredential ||
+            responseCredential.type != GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+        ) {
+            return Result.failure(IllegalStateException("Unexpected credential type returned by Google Sign-In."))
+        }
+
+        val googleCred = GoogleIdTokenCredential.createFrom(responseCredential.data)
+        val idToken = googleCred.idToken
+        val email = normalizeEmailInput(googleCred.id)
+        if (!expectedEmail.isNullOrBlank() && email != normalizeEmailInput(expectedEmail)) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "Selected Google account ($email) does not match ${normalizeEmailInput(expectedEmail)}."
+                )
+            )
+        }
+
+        // Exchange ID token with Firebase Authentication so backend rules & claims align.
+        val firebaseResult = runCatching {
+            val authCred = GoogleAuthProvider.getCredential(idToken, null)
+            Firebase.auth.signInWithCredential(authCred).await()
+        }
+        val firebaseUser = firebaseResult.getOrNull()?.user
+        if (firebaseResult.isFailure) {
+            val ex = firebaseResult.exceptionOrNull()
+            if (ex is CancellationException) throw ex
+            Log.e(TAG, "Firebase Google credential exchange failed", ex)
+            val code = (ex as? FirebaseAuthException)?.errorCode.orEmpty()
+            val msg = ex?.localizedMessage.orEmpty()
+            if (msg.contains("API key not valid", ignoreCase = true)) {
+                return Result.failure(
+                    IllegalStateException(
+                        "Firebase rejected the Android API key for Google Sign-In. Update app/google-services.json or remove API key restrictions in Google Cloud Console."
+                    )
+                )
+            }
+            if (code == "ERROR_OPERATION_NOT_ALLOWED") {
+                return Result.failure(
+                    IllegalStateException(
+                        "Google Sign-In provider is disabled in Firebase Console. Enable it under Authentication → Sign-in method, or use the direct email option below."
+                    )
+                )
+            }
+            val detail = if (code.isNotBlank()) "[$code] $msg" else msg.ifBlank { "Firebase Google authentication failed." }
+            return Result.failure(IllegalStateException(detail))
+        }
+
+        val display = googleCred.displayName?.trim().orEmpty()
+            .ifBlank { firebaseUser?.displayName?.trim().orEmpty() }
+            .ifBlank { email.substringBefore('@').replaceFirstChar(Char::uppercase) }
+        val sub = firebaseUser?.uid?.takeIf { it.isNotBlank() }
+            ?: ("g_" + CryptoManager.sha256Hex("GOOGLE_EMAIL:$email").take(20))
+
+        return Result.success(
+            GoogleAuthIdentity(
+                googleSub = sub,
+                email = email,
+                displayName = display,
+                photoUri = googleCred.profilePictureUri?.toString() ?: firebaseUser?.photoUrl?.toString(),
+                firebaseUid = firebaseUser?.uid
+            )
+        )
+    }
+
     suspend fun signInWithGoogle(
         context: Context,
         expectedEmail: String? = null
@@ -130,93 +244,78 @@ object GoogleCredentialSignInHelper {
         val webClientId = runCatching { context.getString(R.string.default_web_client_id) }.getOrNull().orEmpty()
         if (webClientId.isBlank()) {
             return Result.failure(
-                IllegalStateException("Google Sign-In is missing default_web_client_id. Check app/google-services.json.")
+                IllegalStateException("Google Sign-In is missing default_web_client_id. Use the direct Gmail option below.")
+            )
+        }
+        if (webClientId.contains("placeholder", ignoreCase = true) || webClientId.startsWith("000000000000")) {
+            return Result.failure(
+                IllegalStateException(
+                    "This APK was built with a placeholder google-services.json (no OAuth client). Use the direct Gmail option below, or commit real app/google-services.json and rebuild."
+                )
             )
         }
 
+        val credentialManager = CredentialManager.create(activity)
+        val signInOption = GetSignInWithGoogleOption.Builder(webClientId).build()
+        val primaryRequest = GetCredentialRequest.Builder()
+            .addCredentialOption(signInOption)
+            .build()
+
         return try {
-            val credentialManager = CredentialManager.create(context)
-            val option = GetSignInWithGoogleOption.Builder(webClientId).build()
-            val request = GetCredentialRequest.Builder()
-                .addCredentialOption(option)
-                .build()
-
-            val response = credentialManager.getCredential(activity, request)
-            val credential = response.credential
-            if (credential is CustomCredential &&
-                credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-            ) {
-                val googleCred = GoogleIdTokenCredential.createFrom(credential.data)
-                val idToken = googleCred.idToken
-                val email = normalizeEmailInput(googleCred.id)
-                if (!expectedEmail.isNullOrBlank() && email != normalizeEmailInput(expectedEmail)) {
-                    return Result.failure(
-                        IllegalArgumentException(
-                            "Selected Google account ($email) does not match ${normalizeEmailInput(expectedEmail)}."
-                        )
-                    )
-                }
-
-                // Exchange ID token with Firebase Authentication so backend rules & claims align.
-                val firebaseResult = runCatching {
-                    val authCred = GoogleAuthProvider.getCredential(idToken, null)
-                    Firebase.auth.signInWithCredential(authCred).await()
-                }
-                val firebaseUser = firebaseResult.getOrNull()?.user
-                if (firebaseResult.isFailure) {
-                    val ex = firebaseResult.exceptionOrNull()
-                    if (ex is CancellationException) throw ex
-                    Log.e(TAG, "Firebase Google credential exchange failed", ex)
-                    val msg = ex?.localizedMessage.orEmpty()
-                    if (msg.contains("API key not valid", ignoreCase = true)) {
-                        return Result.failure(
-                            IllegalStateException(
-                                "Firebase rejected the Android API key for Google Sign-In. Update app/google-services.json or remove API key restrictions in Google Cloud Console."
-                            )
-                        )
-                    }
-                    return Result.failure(
-                        IllegalStateException(msg.ifBlank { "Firebase Google authentication failed." })
-                    )
-                }
-
-                val display = googleCred.displayName?.trim().orEmpty()
-                    .ifBlank { firebaseUser?.displayName?.trim().orEmpty() }
-                    .ifBlank { email.substringBefore('@').replaceFirstChar(Char::uppercase) }
-                val sub = firebaseUser?.uid?.takeIf { it.isNotBlank() }
-                    ?: ("g_" + CryptoManager.sha256Hex("GOOGLE_EMAIL:$email").take(20))
-
-                Result.success(
-                    GoogleAuthIdentity(
-                        googleSub = sub,
-                        email = email,
-                        displayName = display,
-                        photoUri = googleCred.profilePictureUri?.toString() ?: firebaseUser?.photoUrl?.toString(),
-                        firebaseUid = firebaseUser?.uid
-                    )
-                )
-            } else {
-                Result.failure(IllegalStateException("Unexpected credential type returned by Google Sign-In."))
-            }
+            val response = credentialManager.getCredential(activity, primaryRequest)
+            exchangeCredentialResponse(response.credential, expectedEmail)
         } catch (e: CancellationException) {
             throw e
         } catch (e: GetCredentialCancellationException) {
-            Log.w(TAG, "User cancelled Google Sign-In picker or Play Services rejected request", e)
-            Result.failure(IllegalStateException("Google Sign-In was cancelled by system. You can enter your Google account directly below."))
+            val rawMsg = e.message.orEmpty().trim()
+            Log.w(TAG, "GetSignInWithGoogleOption cancelled (type=${e.type}, msg=$rawMsg)", e)
+
+            // Retry once with GetGoogleIdOption in a separate single-option request if Play Services rejected the first flow.
+            if (looksLikeSystemRejection(rawMsg)) {
+                try {
+                    val googleIdOption = GetGoogleIdOption.Builder()
+                        .setFilterByAuthorizedAccounts(false)
+                        .setServerClientId(webClientId)
+                        .setAutoSelectEnabled(false)
+                        .build()
+                    val fallbackRequest = GetCredentialRequest.Builder()
+                        .addCredentialOption(googleIdOption)
+                        .build()
+                    val fallbackResponse = credentialManager.getCredential(activity, fallbackRequest)
+                    return exchangeCredentialResponse(fallbackResponse.credential, expectedEmail)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (fe: Exception) {
+                    Log.w(TAG, "GetGoogleIdOption fallback also failed: ${fe.message}", fe)
+                }
+            }
+
+            val sha1 = readSigningSha1(context)
+            val detail = if (rawMsg.isNotBlank()) " ($rawMsg)" else ""
+            Result.failure(
+                IllegalStateException(
+                    "Google Sign-In was cancelled by Play Services$detail.\nUse the direct Gmail option below to continue right now.\nAPK SHA-1: $sha1"
+                )
+            )
         } catch (e: NoCredentialException) {
             Log.w(TAG, "No Google account available on device", e)
             Result.failure(
-                IllegalStateException("No Google account found on this device. Add a Google account in Android Settings and try again.")
+                IllegalStateException("No Google account found on this device. Use the direct Gmail option below or add a Google account in Android Settings.")
             )
         } catch (e: GoogleIdTokenParsingException) {
             Log.e(TAG, "Invalid Google ID token", e)
-            Result.failure(IllegalStateException("Could not read Google account token. Please try again."))
+            Result.failure(IllegalStateException("Could not read Google account token. Use the direct Gmail option below."))
         } catch (e: GetCredentialException) {
-            Log.e(TAG, "Credential Manager error", e)
-            Result.failure(IllegalStateException(e.localizedMessage ?: "Google Sign-In failed. Check SHA-1 fingerprint and Play Services."))
+            val sha1 = readSigningSha1(context)
+            Log.e(TAG, "Credential Manager error (type=${e.type})", e)
+            Result.failure(
+                IllegalStateException(
+                    "${e.localizedMessage ?: "Google Sign-In failed."} Use the direct Gmail option below.\nAPK SHA-1: $sha1"
+                )
+            )
         } catch (e: Exception) {
             Log.e(TAG, "Unexpected Google Sign-In error", e)
-            Result.failure(IllegalStateException(e.localizedMessage ?: "Google Sign-In failed."))
+            Result.failure(IllegalStateException(e.localizedMessage ?: "Google Sign-In failed. Use the direct Gmail option below."))
         }
     }
 

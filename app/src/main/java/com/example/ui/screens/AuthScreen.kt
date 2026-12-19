@@ -420,6 +420,9 @@ fun AuthScreen(
                     selected = isCreateAccount,
                     onClick = {
                         isCreateAccount = true
+                        if (regManualEmail.isBlank() && gmailInput.isNotBlank()) {
+                            regManualEmail = gmailInput
+                        }
                         regStep = if (verifiedGoogle == null) 1 else regStep
                         errorMessage = null
                         infoMessage = null
@@ -446,7 +449,9 @@ fun AuthScreen(
                 }
             }
 
-            if (!errorMessage.isNullOrBlank()) {
+            val showInlineAuthError = (!isCreateAccount && selectedLoginMethod == LoginMethod.GMAIL) ||
+                (isCreateAccount && regStep == 1 && verifiedGoogle == null)
+            if (!errorMessage.isNullOrBlank() && !showInlineAuthError) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = CoralRose.copy(alpha = 0.14f),
@@ -538,7 +543,7 @@ fun AuthScreen(
                             OutlinedTextField(
                                 value = gmailInput,
                                 onValueChange = { gmailInput = it.trim().take(160) },
-                                label = { Text("Registered Gmail ID (Optional filter)") },
+                                label = { Text("Gmail ID") },
                                 placeholder = { Text("name@gmail.com") },
                                 leadingIcon = { Icon(Icons.Default.Email, contentDescription = null) },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
@@ -633,6 +638,35 @@ fun AuthScreen(
                                     .testTag("auth_login_gmail_password_button")
                             ) {
                                 Text("Login with Gmail ID & Password")
+                            }
+                            if (!errorMessage.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = CoralRose.copy(alpha = 0.14f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text(
+                                            text = errorMessage.orEmpty(),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = CoralRose
+                                        )
+                                        TextButton(
+                                            onClick = {
+                                                if (regManualEmail.isBlank() && gmailInput.isNotBlank()) {
+                                                    regManualEmail = gmailInput
+                                                }
+                                                isCreateAccount = true
+                                                regStep = if (verifiedGoogle == null) 1 else regStep
+                                                errorMessage = null
+                                            },
+                                            modifier = Modifier.testTag("auth_jump_register_direct")
+                                        ) {
+                                            Text("New account? Register directly with Gmail →", color = AquaTeal)
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -850,13 +884,29 @@ fun AuthScreen(
                                     }
                                 }
 
+                                if (!errorMessage.isNullOrBlank()) {
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = CoralRose.copy(alpha = 0.14f),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = errorMessage.orEmpty(),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = CoralRose,
+                                            modifier = Modifier.padding(10.dp)
+                                        )
+                                    }
+                                }
+
                                 Spacer(modifier = Modifier.height(14.dp))
                                 HorizontalDivider()
                                 Spacer(modifier = Modifier.height(10.dp))
                                 Text(
                                     text = "Google popup cancelled or not working on this device? Register directly with your Google email:",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = AquaTeal
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
                                 OutlinedTextField(
