@@ -31,19 +31,27 @@ data class SpreadsheetData(
     val cols: Int = 6,
     val cells: Map<String, String> = emptyMap(),
     val formats: Map<String, CellFormat> = emptyMap(),
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val cellUpdatedAt: Map<String, Long> = emptyMap(),
+    val formatUpdatedAt: Map<String, Long> = emptyMap()
 ) {
     fun toJsonString(): String {
         val cellsObj = JSONObject()
         cells.forEach { (k, v) -> if (v.isNotEmpty()) cellsObj.put(k, v) }
         val fmtObj = JSONObject()
         formats.forEach { (k, v) -> fmtObj.put(k, v.toJson()) }
+        val cellTsObj = JSONObject()
+        cellUpdatedAt.forEach { (k, v) -> cellTsObj.put(k, v) }
+        val fmtTsObj = JSONObject()
+        formatUpdatedAt.forEach { (k, v) -> fmtTsObj.put(k, v) }
         return JSONObject()
             .put("rows", rows)
             .put("cols", cols)
             .put("cells", cellsObj)
             .put("formats", fmtObj)
             .put("updatedAtMs", updatedAtMs)
+            .put("cellUpdatedAt", cellTsObj)
+            .put("formatUpdatedAt", fmtTsObj)
             .toString()
     }
 
@@ -70,35 +78,76 @@ data class SpreadsheetData(
                     fmtMap[k] = CellFormat.fromJson(fObj.optJSONObject(k))
                 }
             }
+            val cellTsMap = linkedMapOf<String, Long>()
+            val ctObj = obj.optJSONObject("cellUpdatedAt")
+            if (ctObj != null) {
+                val keys = ctObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    cellTsMap[k] = ctObj.optLong(k, 0L)
+                }
+            }
+            val fmtTsMap = linkedMapOf<String, Long>()
+            val ftObj = obj.optJSONObject("formatUpdatedAt")
+            if (ftObj != null) {
+                val keys = ftObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    fmtTsMap[k] = ftObj.optLong(k, 0L)
+                }
+            }
             SpreadsheetData(
                 rows = rows,
                 cols = cols,
                 cells = cellsMap,
                 formats = fmtMap,
-                updatedAtMs = obj.optLong("updatedAtMs", 0L)
+                updatedAtMs = obj.optLong("updatedAtMs", 0L),
+                cellUpdatedAt = cellTsMap,
+                formatUpdatedAt = fmtTsMap
             )
         } catch (_: Exception) {
             SpreadsheetData()
         }
 
         fun mergeLww(local: SpreadsheetData, remote: SpreadsheetData): SpreadsheetData {
-            return if (remote.updatedAtMs > local.updatedAtMs) {
-                SpreadsheetData(
-                    rows = maxOf(local.rows, remote.rows),
-                    cols = maxOf(local.cols, remote.cols),
-                    cells = local.cells + remote.cells,
-                    formats = local.formats + remote.formats,
-                    updatedAtMs = remote.updatedAtMs
-                )
-            } else {
-                SpreadsheetData(
-                    rows = maxOf(local.rows, remote.rows),
-                    cols = maxOf(local.cols, remote.cols),
-                    cells = remote.cells + local.cells,
-                    formats = remote.formats + local.formats,
-                    updatedAtMs = local.updatedAtMs
-                )
+            val allCellKeys = local.cells.keys + remote.cells.keys + local.cellUpdatedAt.keys + remote.cellUpdatedAt.keys
+            val mergedCells = linkedMapOf<String, String>()
+            val mergedCellTs = linkedMapOf<String, Long>()
+            for (k in allCellKeys) {
+                val lTs = local.cellUpdatedAt[k] ?: if (k in local.cells) local.updatedAtMs else -1L
+                val rTs = remote.cellUpdatedAt[k] ?: if (k in remote.cells) remote.updatedAtMs else -1L
+                val takeRemote = rTs > lTs
+                val value = if (takeRemote) remote.cells[k] else local.cells[k]
+                val ts = maxOf(lTs, rTs)
+                if (!value.isNullOrEmpty()) {
+                    mergedCells[k] = value
+                }
+                if (ts >= 0L) {
+                    mergedCellTs[k] = ts
+                }
             }
+
+            val allFmtKeys = local.formats.keys + remote.formats.keys + local.formatUpdatedAt.keys + remote.formatUpdatedAt.keys
+            val mergedFormats = linkedMapOf<String, CellFormat>()
+            val mergedFmtTs = linkedMapOf<String, Long>()
+            for (k in allFmtKeys) {
+                val lTs = local.formatUpdatedAt[k] ?: if (k in local.formats) local.updatedAtMs else -1L
+                val rTs = remote.formatUpdatedAt[k] ?: if (k in remote.formats) remote.updatedAtMs else -1L
+                val fmt = if (rTs > lTs) remote.formats[k] else local.formats[k]
+                val ts = maxOf(lTs, rTs)
+                if (fmt != null) mergedFormats[k] = fmt
+                if (ts >= 0L) mergedFmtTs[k] = ts
+            }
+
+            return SpreadsheetData(
+                rows = maxOf(local.rows, remote.rows),
+                cols = maxOf(local.cols, remote.cols),
+                cells = mergedCells,
+                formats = mergedFormats,
+                updatedAtMs = maxOf(local.updatedAtMs, remote.updatedAtMs),
+                cellUpdatedAt = mergedCellTs,
+                formatUpdatedAt = mergedFmtTs
+            )
         }
     }
 }

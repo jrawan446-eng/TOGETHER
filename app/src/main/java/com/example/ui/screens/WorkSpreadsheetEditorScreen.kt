@@ -86,18 +86,34 @@ fun WorkSpreadsheetEditorScreen(
 
     var title by remember(spreadsheet.id) { mutableStateOf(spreadsheet.title) }
     var sheet by remember(spreadsheet.id) { mutableStateOf(SpreadsheetData.fromJson(spreadsheet.sheetJson)) }
+    var isDirty by remember(spreadsheet.id) { mutableStateOf(false) }
     var selectedCell by remember(spreadsheet.id) { mutableStateOf("A1") }
     var formulaDraft by remember(spreadsheet.id, selectedCell) { mutableStateOf(sheet.cells[selectedCell].orEmpty()) }
     var showHistory by remember { mutableStateOf(false) }
     var showShare by remember { mutableStateOf(false) }
 
+    // Merge incoming collaborator updates live without losing unsaved local cell edits.
+    LaunchedEffect(spreadsheet.sheetJson, spreadsheet.updatedAtMs, spreadsheet.title) {
+        val incoming = SpreadsheetData.fromJson(spreadsheet.sheetJson)
+        val merged = SpreadsheetData.mergeLww(sheet, incoming)
+        if (merged.toJsonString() != sheet.toJsonString()) {
+            sheet = merged
+        }
+        if (!isDirty && spreadsheet.title.isNotBlank() && spreadsheet.title != title) {
+            title = spreadsheet.title
+        }
+    }
+
     LaunchedEffect(selectedCell, sheet.cells[selectedCell]) {
         formulaDraft = sheet.cells[selectedCell].orEmpty()
     }
 
-    LaunchedEffect(title, sheet) {
-        delay(1200L)
+    // Only auto-save when the user actually edited something (prevents opening from overwriting remote changes).
+    LaunchedEffect(title, sheet, isDirty) {
+        if (!isDirty) return@LaunchedEffect
+        delay(900L)
         onSave(title, sheet, false)
+        isDirty = false
     }
 
     if (showHistory) {
@@ -184,7 +200,10 @@ fun WorkSpreadsheetEditorScreen(
                 }
                 OutlinedTextField(
                     value = title,
-                    onValueChange = { title = it.take(80) },
+                    onValueChange = {
+                        title = it.take(80)
+                        isDirty = true
+                    },
                     singleLine = true,
                     modifier = Modifier.weight(1f).testTag("sheet_title_input")
                 )
@@ -194,7 +213,10 @@ fun WorkSpreadsheetEditorScreen(
                 IconButton(onClick = { showShare = true }) {
                     Icon(Icons.Default.Share, contentDescription = "Share spreadsheet", tint = AquaTeal)
                 }
-                IconButton(onClick = { onSave(title, sheet, true) }, modifier = Modifier.testTag("sheet_save_button")) {
+                IconButton(onClick = {
+                    onSave(title, sheet, true)
+                    isDirty = false
+                }, modifier = Modifier.testTag("sheet_save_button")) {
                     Icon(Icons.Default.Save, contentDescription = "Save snapshot", tint = EmeraldLive)
                 }
             }
@@ -231,9 +253,12 @@ fun WorkSpreadsheetEditorScreen(
                     value = formulaDraft,
                     onValueChange = { next ->
                         formulaDraft = next
+                        val now = System.currentTimeMillis()
                         val updatedCells = sheet.cells.toMutableMap()
                         if (next.isEmpty()) updatedCells.remove(selectedCell) else updatedCells[selectedCell] = next
-                        sheet = sheet.copy(cells = updatedCells, updatedAtMs = System.currentTimeMillis())
+                        val updatedCellTs = sheet.cellUpdatedAt.toMutableMap().apply { put(selectedCell, now) }
+                        sheet = sheet.copy(cells = updatedCells, cellUpdatedAt = updatedCellTs, updatedAtMs = now)
+                        isDirty = true
                     },
                     placeholder = { Text("Value or =SUM(A1:A5)") },
                     singleLine = true,
@@ -241,10 +266,13 @@ fun WorkSpreadsheetEditorScreen(
                 )
                 IconButton(
                     onClick = {
+                        val now = System.currentTimeMillis()
                         val curFmt = sheet.formats[selectedCell] ?: CellFormat()
                         val updatedFmt = sheet.formats.toMutableMap()
                         updatedFmt[selectedCell] = curFmt.copy(bold = !curFmt.bold)
-                        sheet = sheet.copy(formats = updatedFmt, updatedAtMs = System.currentTimeMillis())
+                        val updatedFmtTs = sheet.formatUpdatedAt.toMutableMap().apply { put(selectedCell, now) }
+                        sheet = sheet.copy(formats = updatedFmt, formatUpdatedAt = updatedFmtTs, updatedAtMs = now)
+                        isDirty = true
                     },
                     modifier = Modifier.testTag("sheet_bold_button")
                 ) {
@@ -267,16 +295,40 @@ fun WorkSpreadsheetEditorScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text("v${spreadsheet.versionNumber} • ${spreadsheet.syncStatus}", style = MaterialTheme.typography.labelSmall, color = AquaTeal)
-            TextButton(onClick = { sheet = sheet.copy(rows = (sheet.rows + 1).coerceAtMost(50)) }, modifier = Modifier.testTag("sheet_add_row")) {
+            TextButton(onClick = {
+                sheet = sheet.copy(rows = (sheet.rows + 1).coerceAtMost(50), updatedAtMs = System.currentTimeMillis())
+                isDirty = true
+            }, modifier = Modifier.testTag("sheet_add_row")) {
                 Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp)); Text("Row")
             }
-            TextButton(onClick = { sheet = sheet.copy(rows = (sheet.rows - 1).coerceAtLeast(3)) }) {
+            TextButton(onClick = {
+                val nextRows = (sheet.rows - 1).coerceAtLeast(3)
+                val now = System.currentTimeMillis()
+                val prunedCells = sheet.cells.filterKeys { key ->
+                    val rowIdx = SpreadsheetFormulaEngine.parseCellCoord(key)?.first ?: 0
+                    rowIdx < nextRows
+                }
+                sheet = sheet.copy(rows = nextRows, cells = prunedCells, updatedAtMs = now)
+                isDirty = true
+            }) {
                 Icon(Icons.Default.Remove, contentDescription = null, modifier = Modifier.size(16.dp)); Text("Row")
             }
-            TextButton(onClick = { sheet = sheet.copy(cols = (sheet.cols + 1).coerceAtMost(15)) }, modifier = Modifier.testTag("sheet_add_col")) {
+            TextButton(onClick = {
+                sheet = sheet.copy(cols = (sheet.cols + 1).coerceAtMost(15), updatedAtMs = System.currentTimeMillis())
+                isDirty = true
+            }, modifier = Modifier.testTag("sheet_add_col")) {
                 Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp)); Text("Col")
             }
-            TextButton(onClick = { sheet = sheet.copy(cols = (sheet.cols - 1).coerceAtLeast(2)) }) {
+            TextButton(onClick = {
+                val nextCols = (sheet.cols - 1).coerceAtLeast(2)
+                val now = System.currentTimeMillis()
+                val prunedCells = sheet.cells.filterKeys { key ->
+                    val colIdx = SpreadsheetFormulaEngine.parseCellCoord(key)?.second ?: 0
+                    colIdx < nextCols
+                }
+                sheet = sheet.copy(cols = nextCols, cells = prunedCells, updatedAtMs = now)
+                isDirty = true
+            }) {
                 Icon(Icons.Default.Remove, contentDescription = null, modifier = Modifier.size(16.dp)); Text("Col")
             }
         }

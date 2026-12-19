@@ -23,34 +23,49 @@ import org.robolectric.annotation.Config
 class TogetherPlatformFeaturesTest {
 
     @Test
-    fun `together number classification follows exact difference count formula`() {
-        // 10-digit solid -> maxFreq = 10, diff = 0 -> DIAMOND
-        val diamondSolid = TogetherNumberEngine.classify("9999999999")
-        assertEquals(0, diamondSolid.differenceCount)
-        assertEquals(TogetherNumberCategory.DIAMOND, diamondSolid.category)
+    fun `together number classification follows strict GOLDEN to FREE pattern priority`() {
+        // GOLDEN (highest tier: 9–10 matching / full-number patterns)
+        val goldenSolid = TogetherNumberEngine.classify("9999999999")
+        assertEquals(TogetherNumberCategory.GOLDEN, goldenSolid.category)
 
-        // maxFreq = 8, diff = 2 -> DIAMOND
-        val diamond2 = TogetherNumberEngine.classify("7777777789")
-        assertEquals(2, diamond2.differenceCount)
-        assertEquals(TogetherNumberCategory.DIAMOND, diamond2.category)
+        val goldenNine = TogetherNumberEngine.classify("7777777778")
+        assertEquals(TogetherNumberCategory.GOLDEN, goldenNine.category)
 
-        // maxFreq = 6, diff = 4 -> PLATINUM
-        val platinum = TogetherNumberEngine.classify("5555551234")
-        assertEquals(4, platinum.differenceCount)
-        assertEquals(TogetherNumberCategory.PLATINUM, platinum.category)
+        val goldenAlt = TogetherNumberEngine.classify("1212121212")
+        assertEquals(TogetherNumberCategory.GOLDEN, goldenAlt.category)
 
-        // maxFreq = 5, diff = 5 -> GOLD
-        val gold = TogetherNumberEngine.classify("8888812345")
-        assertEquals(5, gold.differenceCount)
-        assertEquals(TogetherNumberCategory.GOLD, gold.category)
+        val goldenPal = TogetherNumberEngine.classify("1234554321")
+        assertEquals(TogetherNumberCategory.GOLDEN, goldenPal.category)
 
-        // maxFreq = 2, diff = 8 -> SILVER (when listed) or NORMAL (when free registration)
-        val silver = TogetherNumberEngine.classify("9000123456", forcePremiumTier = true)
-        assertEquals(7, silver.differenceCount)
-        assertEquals(TogetherNumberCategory.SILVER, silver.category)
+        // PLATINUM (7–8 matching digits or multiple strong repeated groups)
+        assertEquals(TogetherNumberCategory.PLATINUM, TogetherNumberEngine.classify("1112223345").category)
+        assertEquals(TogetherNumberCategory.PLATINUM, TogetherNumberEngine.classify("1113333987").category)
+        assertEquals(TogetherNumberCategory.PLATINUM, TogetherNumberEngine.classify("1122334455").category)
+        assertEquals(TogetherNumberCategory.PLATINUM, TogetherNumberEngine.classify("1112224567").category)
+        assertEquals(TogetherNumberCategory.PLATINUM, TogetherNumberEngine.classify("7777777789").category)
 
-        val normal = TogetherNumberEngine.classify("9123456780", forcePremiumTier = false)
-        assertEquals(TogetherNumberCategory.NORMAL, normal.category)
+        // GOLD (5–6 matching digits / strong repeated combinations)
+        assertEquals(TogetherNumberCategory.GOLD, TogetherNumberEngine.classify("5555551234").category)
+        assertEquals(TogetherNumberCategory.GOLD, TogetherNumberEngine.classify("8888812345").category)
+
+        // SILVER (2–4 matching digits / simple repeats)
+        assertEquals(TogetherNumberCategory.SILVER, TogetherNumberEngine.classify("9000123456").category)
+        assertEquals(TogetherNumberCategory.SILVER, TogetherNumberEngine.classify("1123456789").category)
+        assertEquals(TogetherNumberCategory.SILVER, TogetherNumberEngine.classify("8080765432").category)
+
+        // FREE (random / no meaningful repeating pattern)
+        assertEquals(TogetherNumberCategory.FREE, TogetherNumberEngine.classify("9123456780").category)
+        assertEquals(TogetherNumberCategory.FREE, TogetherNumberEngine.classify("1234567890").category)
+
+        // Backward-compatible legacy alias mapping
+        assertEquals(TogetherNumberCategory.FREE, TogetherNumberCategory.fromNameOrNormal("NORMAL"))
+        assertEquals(TogetherNumberCategory.GOLDEN, TogetherNumberCategory.fromNameOrNormal("DIAMOND"))
+
+        // Priority ordering: GOLDEN rank < PLATINUM < GOLD < SILVER < FREE
+        assertTrue(TogetherNumberEngine.classify("9999999999").differenceCount < TogetherNumberEngine.classify("1112223345").differenceCount)
+        assertTrue(TogetherNumberEngine.classify("1112223345").differenceCount < TogetherNumberEngine.classify("8888812345").differenceCount)
+        assertTrue(TogetherNumberEngine.classify("8888812345").differenceCount < TogetherNumberEngine.classify("1123456789").differenceCount)
+        assertTrue(TogetherNumberEngine.classify("1123456789").differenceCount < TogetherNumberEngine.classify("9123456780").differenceCount)
 
         // Invalid numbers rejected
         assertFalse(TogetherNumberEngine.isValidTenDigitNumber("0123456789"))
@@ -60,10 +75,11 @@ class TogetherPlatformFeaturesTest {
 
     @Test
     fun `default USD prices match specification`() {
+        assertEquals(0.00, TogetherNumberCategory.FREE.defaultPriceUsd, 0.001)
         assertEquals(3.62, TogetherNumberCategory.SILVER.defaultPriceUsd, 0.001)
         assertEquals(14.46, TogetherNumberCategory.GOLD.defaultPriceUsd, 0.001)
         assertEquals(54.23, TogetherNumberCategory.PLATINUM.defaultPriceUsd, 0.001)
-        assertEquals(180.77, TogetherNumberCategory.DIAMOND.defaultPriceUsd, 0.001)
+        assertEquals(180.77, TogetherNumberCategory.GOLDEN.defaultPriceUsd, 0.001)
     }
 
     @Test
@@ -94,15 +110,31 @@ class TogetherPlatformFeaturesTest {
     }
 
     @Test
-    fun `spreadsheet JSON round-trip and LWW merge preserve cells`() {
-        val local = SpreadsheetData(rows = 8, cols = 4, cells = mapOf("A1" to "5"), updatedAtMs = 100L)
-        val remote = SpreadsheetData(rows = 10, cols = 5, cells = mapOf("A1" to "9", "B2" to "12"), updatedAtMs = 200L)
+    fun `spreadsheet JSON round-trip and per-cell LWW merge preserve concurrent edits`() {
+        val local = SpreadsheetData(
+            rows = 8,
+            cols = 4,
+            cells = mapOf("A1" to "local_new", "C3" to "keep_me"),
+            formats = mapOf("C3" to com.example.core.CellFormat(bold = true)),
+            updatedAtMs = 150L,
+            cellUpdatedAt = mapOf("A1" to 300L, "C3" to 150L),
+            formatUpdatedAt = mapOf("C3" to 250L)
+        )
+        val remote = SpreadsheetData(
+            rows = 10,
+            cols = 5,
+            cells = mapOf("A1" to "remote_old", "B2" to "remote_new"),
+            updatedAtMs = 200L,
+            cellUpdatedAt = mapOf("A1" to 120L, "B2" to 220L)
+        )
         val merged = SpreadsheetData.mergeLww(local, remote)
         val decoded = SpreadsheetData.fromJson(merged.toJsonString())
         assertEquals(10, decoded.rows)
         assertEquals(5, decoded.cols)
-        assertEquals("9", decoded.cells["A1"])
-        assertEquals("12", decoded.cells["B2"])
+        assertEquals("local_new", decoded.cells["A1"])
+        assertEquals("remote_new", decoded.cells["B2"])
+        assertEquals("keep_me", decoded.cells["C3"])
+        assertTrue(decoded.formats["C3"]?.bold == true)
     }
 
     @Test

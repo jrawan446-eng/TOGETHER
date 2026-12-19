@@ -188,7 +188,8 @@ private fun TogetherRoot() {
         withContext(Dispatchers.IO) {
             com.example.data.TogetherNumberRepository(
                 accountDao = db.accountDao(),
-                marketplaceDao = db.numberMarketplaceDao()
+                marketplaceDao = db.numberMarketplaceDao(),
+                context = appContext
             ).ensureSeededCatalog()
         }
     }
@@ -500,13 +501,20 @@ private fun AuthenticatedTogetherApp(
         }
 
         if (showUploadStatusDialog) {
+            var statusUploading by remember { mutableStateOf(false) }
+            var statusUploadError by remember { mutableStateOf<String?>(null) }
             UploadStatusDialog(
                 initialMediaMode = uploadStatusInitialMode,
                 defaultVisibility = myProfile?.statusPrivacyMode ?: "CONTACTS",
                 defaultExcludedUids = myProfile?.statusExcludedUids.orEmpty(),
                 defaultAllowedUids = myProfile?.statusAllowedUids.orEmpty(),
                 contacts = contactsList,
+                isUploading = statusUploading,
+                uploadError = statusUploadError,
                 onPost = { caption, mediaType, imageBase64, videoUri, videoDurationMs, bgColorHex, visibility, allowedUids, excludedUids ->
+                    if (statusUploading) return@UploadStatusDialog
+                    statusUploading = true
+                    statusUploadError = null
                     mainViewModel.postStatus(
                         caption = caption,
                         mediaType = mediaType,
@@ -516,12 +524,24 @@ private fun AuthenticatedTogetherApp(
                         bgColorHex = bgColorHex,
                         visibility = visibility,
                         allowedUids = allowedUids,
-                        excludedUids = excludedUids
-                    ) {
+                        excludedUids = excludedUids,
+                        onError = { err ->
+                            statusUploading = false
+                            statusUploadError = err
+                        },
+                        onSuccess = {
+                            statusUploading = false
+                            statusUploadError = null
+                            showUploadStatusDialog = false
+                        }
+                    )
+                },
+                onDismiss = {
+                    if (!statusUploading) {
+                        statusUploadError = null
                         showUploadStatusDialog = false
                     }
-                },
-                onDismiss = { showUploadStatusDialog = false }
+                }
             )
         }
 

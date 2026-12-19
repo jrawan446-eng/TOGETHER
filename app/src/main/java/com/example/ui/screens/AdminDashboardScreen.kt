@@ -156,7 +156,7 @@ fun AdminDashboardScreen(
                     item {
                         Text("Dynamic USD Category Pricing", style = MaterialTheme.typography.titleMedium)
                     }
-                    items(TogetherNumberCategory.entries.filter { it != TogetherNumberCategory.NORMAL }) { cat ->
+                    items(TogetherNumberCategory.entries.filter { it != TogetherNumberCategory.FREE }) { cat ->
                         val curPrice = pricingConfigs.firstOrNull { it.category == cat.name }?.priceUsd ?: cat.defaultPriceUsd
                         var draft by remember(cat.name, curPrice) { mutableStateOf(String.format(java.util.Locale.US, "%.2f", curPrice)) }
                         GlassCard {

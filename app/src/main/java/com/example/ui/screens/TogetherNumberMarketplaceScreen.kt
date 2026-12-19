@@ -100,18 +100,21 @@ fun TogetherNumberMarketplaceScreen(
 
     val priceMap = remember(pricingConfigs) {
         val map = mutableMapOf<String, Double>()
-        TogetherNumberCategory.entries.filter { it != TogetherNumberCategory.NORMAL }.forEach {
+        TogetherNumberCategory.entries.filter { it != TogetherNumberCategory.FREE }.forEach {
             map[it.name] = it.defaultPriceUsd
         }
-        pricingConfigs.forEach { map[it.category] = it.priceUsd }
+        pricingConfigs.forEach {
+            val mapped = TogetherNumberCategory.fromNameOrNormal(it.category)
+            if (mapped != TogetherNumberCategory.FREE) map[mapped.name] = it.priceUsd
+        }
         map
     }
 
     val categoryOptions = remember(selectedTier) {
         when (selectedTier) {
-            NumberTierFilter.FREE -> listOf(TogetherNumberCategory.NORMAL.name)
-            NumberTierFilter.PAID -> listOf("ALL", "SILVER", "GOLD", "PLATINUM", "DIAMOND")
-            NumberTierFilter.ALL -> listOf("ALL", "NORMAL", "SILVER", "GOLD", "PLATINUM", "DIAMOND")
+            NumberTierFilter.FREE -> listOf(TogetherNumberCategory.FREE.name)
+            NumberTierFilter.PAID -> listOf("ALL", "SILVER", "GOLD", "PLATINUM", "GOLDEN")
+            NumberTierFilter.ALL -> listOf("ALL", "FREE", "SILVER", "GOLD", "PLATINUM", "GOLDEN")
         }
     }
 
@@ -127,20 +130,21 @@ fun TogetherNumberMarketplaceScreen(
     ) {
         val cleanQ = TogetherNumberEngine.normalizeDigits(searchInput).take(10)
         listings.map { item ->
-            val isNormal = item.category.equals(TogetherNumberCategory.NORMAL.name, ignoreCase = true)
-            val resolvedPrice = if (isNormal) 0.0 else (priceMap[item.category] ?: item.priceUsd)
+            val cat = TogetherNumberCategory.fromNameOrNormal(item.category)
+            val isFree = cat == TogetherNumberCategory.FREE
+            val resolvedPrice = if (isFree) 0.0 else (priceMap[cat.name] ?: item.priceUsd)
             val effectiveStatus = if (item.number in takenNumbers && item.status == "AVAILABLE") {
                 "SOLD"
             } else {
                 item.status
             }
-            item.copy(priceUsd = resolvedPrice, status = effectiveStatus)
+            item.copy(category = cat.name, priceUsd = resolvedPrice, status = effectiveStatus)
         }.filter { item ->
-            val isNormal = item.category.equals(TogetherNumberCategory.NORMAL.name, ignoreCase = true)
+            val isFree = item.category == TogetherNumberCategory.FREE.name
             val matchesTier = when (selectedTier) {
                 NumberTierFilter.ALL -> true
-                NumberTierFilter.FREE -> isNormal
-                NumberTierFilter.PAID -> !isNormal
+                NumberTierFilter.FREE -> isFree
+                NumberTierFilter.PAID -> !isFree
             }
             val matchesCat = selectedCategory == "ALL" || item.category.equals(selectedCategory, ignoreCase = true)
             val matchesAvail = if (selectedTier == NumberTierFilter.FREE) item.status == "AVAILABLE" else true
@@ -200,7 +204,7 @@ fun TogetherNumberMarketplaceScreen(
             title = { Text("Claim Free Number") },
             text = {
                 Text(
-                    text = "Switch your Together Number to ${TogetherNumberEngine.formatDisplay(item.number)} (NORMAL • FREE $0.00 USD)? Availability is checked in real time before claiming.",
+                    text = "Switch your Together Number to ${TogetherNumberEngine.formatDisplay(item.number)} (FREE • $0.00 USD)? Availability is checked in real time before claiming.",
                     style = MaterialTheme.typography.bodySmall
                 )
             },
@@ -350,7 +354,7 @@ fun TogetherNumberMarketplaceScreen(
                                 }
                             )
                             Text(
-                                text = "Pricing formula: Diff = 10 − max digit frequency (0–2 Diamond, 3–4 Platinum, 5–6 Gold, 7–9 Silver; Normal FREE).",
+                                text = "Pattern tiers (highest first): Golden (9–10/full) • Platinum (7–8/multi-group) • Gold (5–6) • Silver (2–4) • Free (random).",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -388,8 +392,8 @@ fun TogetherNumberMarketplaceScreen(
                         onTierSelected = { tier ->
                             selectedTier = tier
                             selectedCategory = when (tier) {
-                                NumberTierFilter.FREE -> TogetherNumberCategory.NORMAL.name
-                                NumberTierFilter.PAID -> if (selectedCategory == TogetherNumberCategory.NORMAL.name) "ALL" else selectedCategory
+                                NumberTierFilter.FREE -> TogetherNumberCategory.FREE.name
+                                NumberTierFilter.PAID -> if (selectedCategory == TogetherNumberCategory.FREE.name) "ALL" else selectedCategory
                                 NumberTierFilter.ALL -> selectedCategory
                             }
                             if (tier == NumberTierFilter.FREE) {
@@ -402,7 +406,7 @@ fun TogetherNumberMarketplaceScreen(
                         selectedCategory = selectedCategory,
                         onCategorySelected = { cat ->
                             selectedCategory = cat
-                            if (cat == TogetherNumberCategory.NORMAL.name) {
+                            if (cat == TogetherNumberCategory.FREE.name) {
                                 selectedTier = NumberTierFilter.FREE
                                 selectedPriceRange = NumberPriceRange.FREE_ONLY
                             }
@@ -414,7 +418,7 @@ fun TogetherNumberMarketplaceScreen(
                             selectedPriceRange = range
                             if (range == NumberPriceRange.FREE_ONLY) {
                                 selectedTier = NumberTierFilter.FREE
-                                selectedCategory = TogetherNumberCategory.NORMAL.name
+                                selectedCategory = TogetherNumberCategory.FREE.name
                             }
                         },
                         selectedSort = selectedSort,
@@ -471,7 +475,7 @@ fun TogetherNumberMarketplaceScreen(
                 } else {
                     items(resolvedListings, key = { it.number }) { item ->
                         val cat = TogetherNumberCategory.fromNameOrNormal(item.category)
-                        val isFree = cat == TogetherNumberCategory.NORMAL
+                        val isFree = cat == TogetherNumberCategory.FREE
                         val displayPrice = if (isFree) 0.0 else (priceMap[item.category] ?: item.priceUsd)
                         TogetherNumberResultCard(
                             item = item,

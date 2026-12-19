@@ -71,7 +71,7 @@ class TogetherP2pEngine(
     val experienceRoomDao = db.experienceRoomDao()
     val usageMetricDao = db.usageMetricDao()
     val numberMarketplaceDao = db.numberMarketplaceDao()
-    val numberRepository = com.example.data.TogetherNumberRepository(accountDao, numberMarketplaceDao)
+    val numberRepository = com.example.data.TogetherNumberRepository(accountDao, numberMarketplaceDao, appContext)
     val workDao = db.workDao()
     val adminAndStreamDao = db.adminAndStreamDao()
 
@@ -1361,11 +1361,12 @@ class TogetherP2pEngine(
                 val sdp = obj.optString("sdp")
                 if (sdp.isNotBlank()) {
                     val activeCall = _activeCallSession.value
-                    val callType = activeCall?.callType ?: (_incomingCallInvite.value?.callType ?: "VIDEO")
+                    val incomingInvite = _incomingCallInvite.value
+                    val callType = activeCall?.callType ?: (incomingInvite?.callType ?: "VIDEO")
                     webRtcManager.handleIncomingOffer(
                         senderUid = env.senderUid,
                         sdpText = sdp,
-                        enableAudio = activeCall != null,
+                        enableAudio = activeCall != null || incomingInvite?.callerUid == env.senderUid,
                         enableVideo = activeCall != null && callType != "VOICE"
                     )
                 }
@@ -1396,6 +1397,11 @@ class TogetherP2pEngine(
                 val roomId = obj.optString("id")
                 if (roomId.isBlank()) return
                 val existing = experienceRoomDao.getRoom(activeUid, roomId)
+                val incomingUpdatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis())
+                // Reject stale WATCH_SYNC packets so old playback positions/URLs never overwrite newer state.
+                if (existing != null && env.type == P2pPacketTypes.WATCH_SYNC && incomingUpdatedAtMs < existing.updatedAtMs) {
+                    return
+                }
                 val incomingStrokes = obj.optString("strokesJson", "[]")
                 val mergedStrokes = if (existing != null && env.type == P2pPacketTypes.WORKSPACE_SYNC) {
                     mergeStrokesJson(existing.strokesJson, incomingStrokes)
@@ -1511,22 +1517,28 @@ class TogetherP2pEngine(
                 val id = obj.optString("id")
                 if (id.isBlank()) return
                 val existing = workDao.getSpreadsheet(activeUid, id)
+                val incomingUpdatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis())
                 val incomingSheet = SpreadsheetData.fromJson(obj.optString("sheetJson", "{}"))
                 val merged = if (existing != null) {
                     SpreadsheetData.mergeLww(SpreadsheetData.fromJson(existing.sheetJson), incomingSheet)
                 } else incomingSheet
+                val resolvedTitle = if (existing != null && incomingUpdatedAtMs < existing.updatedAtMs) {
+                    existing.title
+                } else {
+                    obj.optString("title", existing?.title ?: "Shared Spreadsheet")
+                }
                 workDao.upsertSpreadsheet(
                     WorkSpreadsheetEntity(
                         id = id,
                         ownerUid = activeUid,
-                        workspaceId = obj.optString("workspaceId", ""),
-                        title = obj.optString("title", existing?.title ?: "Shared Spreadsheet"),
+                        workspaceId = obj.optString("workspaceId", existing?.workspaceId ?: ""),
+                        title = resolvedTitle,
                         sheetJson = merged.toJsonString(),
                         memberUidsCsv = obj.optString("memberUidsCsv", listOf(activeUid, env.senderUid).toCsv()),
-                        roleMapJson = obj.optString("roleMapJson", "{}"),
+                        roleMapJson = obj.optString("roleMapJson", existing?.roleMapJson ?: "{}"),
                         syncStatus = "SYNCED_P2P",
                         versionNumber = maxOf(existing?.versionNumber ?: 1, obj.optInt("versionNumber", 1)),
-                        updatedAtMs = maxOf(existing?.updatedAtMs ?: 0L, obj.optLong("updatedAtMs", System.currentTimeMillis()))
+                        updatedAtMs = maxOf(existing?.updatedAtMs ?: 0L, incomingUpdatedAtMs)
                     )
                 )
             }

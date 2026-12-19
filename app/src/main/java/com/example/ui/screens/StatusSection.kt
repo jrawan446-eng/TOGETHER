@@ -809,6 +809,8 @@ fun UploadStatusDialog(
     defaultExcludedUids: List<String> = emptyList(),
     defaultAllowedUids: List<String> = emptyList(),
     contacts: List<ContactEntry> = emptyList(),
+    isUploading: Boolean = false,
+    uploadError: String? = null,
     onPost: (
         caption: String,
         mediaType: String,
@@ -876,7 +878,7 @@ fun UploadStatusDialog(
     }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isUploading) onDismiss() },
         title = { Text("Share Status Update") },
         text = {
             Column(
@@ -1114,14 +1116,17 @@ fun UploadStatusDialog(
                     }
                 }
 
-                if (!errorMsg.isNullOrBlank()) {
-                    Text(errorMsg.orEmpty(), style = MaterialTheme.typography.bodySmall, color = CoralRose)
+                val displayError = uploadError ?: errorMsg
+                if (!displayError.isNullOrBlank()) {
+                    Text(displayError, style = MaterialTheme.typography.bodySmall, color = CoralRose)
                 }
             }
         },
         confirmButton = {
             Button(
+                enabled = !isUploading,
                 onClick = {
+                    if (isUploading) return@Button
                     if (caption.isBlank() && encodedImage.isBlank() && selectedVideoUri.isBlank()) {
                         errorMsg = "Enter text or pick a photo/video."
                         return@Button
@@ -1130,6 +1135,7 @@ fun UploadStatusDialog(
                         errorMsg = "Select at least one contact to share with."
                         return@Button
                     }
+                    errorMsg = null
                     val resolvedType = when {
                         selectedVideoUri.isNotBlank() -> "VIDEO"
                         encodedImage.isNotBlank() -> "IMAGE"
@@ -1149,11 +1155,21 @@ fun UploadStatusDialog(
                 },
                 modifier = Modifier.testTag("status_post_confirm_button")
             ) {
-                Text("Post Status")
+                if (isUploading) {
+                    androidx.compose.material3.CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = Color.White
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Uploading...")
+                } else {
+                    Text(if (!uploadError.isNullOrBlank()) "Retry Post" else "Post Status")
+                }
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(enabled = !isUploading, onClick = onDismiss) { Text("Cancel") }
         }
     )
 }

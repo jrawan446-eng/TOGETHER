@@ -4,15 +4,22 @@ import java.security.SecureRandom
 import kotlin.math.roundToLong
 
 /**
- * Classification tiers for the 10-digit Together Number identity system.
+ * Deterministic pattern-scoring classification tiers for the 10-digit Together Number system.
  *
- * Difference Count formula:
- *   diffCount = 10 - maxDigitFrequency
- *   - 0..2 -> DIAMOND
- *   - 3..4 -> PLATINUM
- *   - 5..6 -> GOLD
- *   - 7..9 -> SILVER
- * Ordinary assigned numbers without a premium listing/upgrade stay NORMAL.
+ * Strict priority order:
+ *   GOLDEN -> PLATINUM -> GOLD -> SILVER -> FREE
+ *
+ * Classification rules (evaluated strictly in descending priority order):
+ *   - GOLDEN   : 9–10 matching/repeated digits with full-number structure (solid digit, 9-of-a-kind,
+ *                full 10-digit palindrome, or full 2-digit alternating pattern like 1212121212).
+ *   - PLATINUM : 7–8 matching digits OR multiple strong repeated groups (e.g. 1112223345,
+ *                1113333987, 1122334455, dual triples like 1112224567, 7–8 of one digit).
+ *   - GOLD     : 5–6 matching digits OR strong repeated combinations (e.g. 5–6 of one digit,
+ *                quad + pair, or triple + pair).
+ *   - SILVER   : 2–4 matching digits OR simple repeats (e.g. single pair, triple, double pair).
+ *   - FREE     : Random / no meaningful repeating pattern (0 matching repeated digits).
+ *
+ * Backward-compatibility: legacy category names "NORMAL" -> FREE and "DIAMOND" -> GOLDEN.
  */
 enum class TogetherNumberCategory(
     val displayName: String,
@@ -21,21 +28,31 @@ enum class TogetherNumberCategory(
     val badgeColorHex: String,
     val playProductId: String
 ) {
-    NORMAL("Normal", "Standard", 0.00, "#64748B", ""),
-    SILVER("Silver", "Diff 7–9", 3.62, "#94A3B8", "together_num_silver"),
-    GOLD("Gold", "Diff 5–6", 14.46, "#F59E0B", "together_num_gold"),
-    PLATINUM("Platinum", "Diff 3–4", 54.23, "#38BDF8", "together_num_platinum"),
-    DIAMOND("Diamond", "Diff 0–2", 180.77, "#C084FC", "together_num_diamond");
+    FREE("Free", "Standard", 0.00, "#64748B", ""),
+    SILVER("Silver", "2–4 Match", 3.62, "#94A3B8", "together_num_silver"),
+    GOLD("Gold", "5–6 Match", 14.46, "#F59E0B", "together_num_gold"),
+    PLATINUM("Platinum", "7–8 Match / Multi-Group", 54.23, "#38BDF8", "together_num_platinum"),
+    GOLDEN("Golden", "9–10 Match / Full Pattern", 180.77, "#C084FC", "together_num_golden");
 
     companion object {
-        fun fromNameOrNormal(raw: String?): TogetherNumberCategory =
-            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: NORMAL
+        fun fromNameOrNormal(raw: String?): TogetherNumberCategory {
+            val normalized = raw?.trim()?.uppercase().orEmpty()
+            return when (normalized) {
+                "FREE", "NORMAL" -> FREE
+                "SILVER" -> SILVER
+                "GOLD" -> GOLD
+                "PLATINUM" -> PLATINUM
+                "GOLDEN", "DIAMOND" -> GOLDEN
+                else -> FREE
+            }
+        }
     }
 }
 
 data class NumberClassification(
     val number: String,
     val maxDigitFrequency: Int,
+    val matchedDigitCount: Int,
     val differenceCount: Int,
     val category: TogetherNumberCategory,
     val patternLabel: String,
@@ -81,78 +98,107 @@ object TogetherNumberEngine {
     }
 
     /**
-     * Evaluates the exact difference count:
-     *   diffCount = 10 - max frequency of any single digit (0..9)
+     * Classifies any 10-digit Together Number using deterministic pattern scoring.
+     * Priority order: GOLDEN -> PLATINUM -> GOLD -> SILVER -> FREE.
      *
-     * When [asMarketplaceListing] is false and the number has no standout pattern
-     * (all digits nearly unique, diffCount >= 8 and no sequence/palindrome), it can
-     * be tagged NORMAL for standard free registration.
+     * Note: [forcePremiumTier] is kept for source compatibility with callers; classification is
+     * strictly pattern-based regardless of flag.
      */
-    fun classify(rawNumber: String, forcePremiumTier: Boolean = true): NumberClassification {
+    fun classify(rawNumber: String, forcePremiumTier: Boolean = false): NumberClassification {
         val digits = normalizeDigits(rawNumber)
         require(digits.length == NUMBER_LENGTH) {
             "Together Number must contain exactly $NUMBER_LENGTH digits."
         }
+
         val freq = IntArray(10)
         for (ch in digits) {
             freq[ch - '0']++
         }
-        val maxFreq = freq.maxOrNull() ?: 1
-        val diffCount = (NUMBER_LENGTH - maxFreq).coerceIn(0, 9)
 
-        val tier = when (diffCount) {
-            in 0..2 -> TogetherNumberCategory.DIAMOND
-            in 3..4 -> TogetherNumberCategory.PLATINUM
-            in 5..6 -> TogetherNumberCategory.GOLD
-            in 7..9 -> if (forcePremiumTier || hasMemorablePattern(digits)) {
-                TogetherNumberCategory.SILVER
-            } else {
-                TogetherNumberCategory.NORMAL
-            }
-            else -> TogetherNumberCategory.NORMAL
+        val maxFreq = freq.maxOrNull() ?: 1
+        val distinctCount = freq.count { it > 0 }
+        // All digit positions belonging to any repeated digit (freq >= 2)
+        val matchedCount = freq.filter { it >= 2 }.sum()
+        val repeatedGroups = freq.filter { it >= 2 }.sortedDescending()
+        val tripleOrMoreGroups = repeatedGroups.count { it >= 3 }
+        val pairGroups = repeatedGroups.count { it == 2 }
+        val longestRun = computeLongestConsecutiveRun(digits)
+
+        val isSolid = distinctCount == 1
+        val isNineOfKind = maxFreq >= 9
+        val isFullPalindrome = digits == digits.reversed()
+        val isFullAlternating2 = digits.length == 10 &&
+            digits[0] != digits[1] &&
+            (0 until 10).all { idx -> digits[idx] == digits[idx % 2] }
+        val isFullHalfRepeat = digits.substring(0, 5) == digits.substring(5, 10)
+        val isNineDigitRun = longestRun >= 9
+
+        // Strict priority: GOLDEN -> PLATINUM -> GOLD -> SILVER -> FREE
+        val (tier, patternLabel, rarityRank) = when {
+            // GOLDEN (highest tier: 9–10 matching / full-number patterns)
+            isSolid -> Triple(TogetherNumberCategory.GOLDEN, "Royal Solid (All Same)", 0)
+            isNineOfKind || isNineDigitRun -> Triple(TogetherNumberCategory.GOLDEN, "Golden Ultra (${maxFreq}x digit)", 0)
+            isFullPalindrome -> Triple(TogetherNumberCategory.GOLDEN, "Golden Palindrome (10-digit mirror)", 1)
+            isFullAlternating2 -> Triple(TogetherNumberCategory.GOLDEN, "Golden Alternating (${digits.take(2)}×5)", 1)
+            isFullHalfRepeat -> Triple(TogetherNumberCategory.GOLDEN, "Golden Mirror Half (${digits.take(5)}×2)", 1)
+
+            // PLATINUM (7–8 matching digits or multiple strong groups: 11122233, 111+222, 111+3333, 1122334455)
+            maxFreq >= 7 -> Triple(TogetherNumberCategory.PLATINUM, "Platinum VIP (${maxFreq}x digit)", 2)
+            tripleOrMoreGroups >= 2 -> Triple(TogetherNumberCategory.PLATINUM, "Platinum Multi-Group (${repeatedGroups.joinToString("+")})", 2)
+            pairGroups >= 4 -> Triple(TogetherNumberCategory.PLATINUM, "Platinum Quint/Quad Pairs (${pairGroups} pairs)", 2)
+            matchedCount in 7..10 -> Triple(TogetherNumberCategory.PLATINUM, "Platinum Cluster ($matchedCount matching digits)", 3)
+
+            // GOLD (5–6 matching digits / strong repeated combinations)
+            maxFreq in 5..6 -> Triple(TogetherNumberCategory.GOLD, "Gold Repeat (${maxFreq}x digit)", 4)
+            matchedCount in 5..6 -> Triple(TogetherNumberCategory.GOLD, "Gold Combo ($matchedCount matching • ${repeatedGroups.joinToString("+")})", 5)
+
+            // SILVER (2–4 matching digits / simple repeats)
+            maxFreq == 4 -> Triple(TogetherNumberCategory.SILVER, "Silver Quad (4x digit)", 6)
+            maxFreq == 3 -> Triple(TogetherNumberCategory.SILVER, "Silver Triple (3x digit)", 7)
+            matchedCount in 2..4 -> Triple(TogetherNumberCategory.SILVER, "Silver Repeat ($matchedCount matching digits)", 8)
+            forcePremiumTier -> Triple(TogetherNumberCategory.SILVER, "Silver Standard", 8)
+
+            // FREE (random / no meaningful repeated pattern)
+            else -> Triple(TogetherNumberCategory.FREE, "Free Standard (Random)", 9)
         }
 
-        val pattern = describePattern(digits, maxFreq, diffCount)
         return NumberClassification(
             number = digits,
             maxDigitFrequency = maxFreq,
-            differenceCount = diffCount,
+            matchedDigitCount = matchedCount,
+            differenceCount = rarityRank,
             category = tier,
-            patternLabel = pattern,
+            patternLabel = patternLabel,
             defaultPriceUsd = tier.defaultPriceUsd
         )
     }
 
-    fun computeDifferenceCount(rawNumber: String): Int {
-        val digits = normalizeDigits(rawNumber)
-        if (digits.length != NUMBER_LENGTH) return -1
-        val freq = IntArray(10)
-        digits.forEach { freq[it - '0']++ }
-        return NUMBER_LENGTH - (freq.maxOrNull() ?: 1)
-    }
-
-    private fun hasMemorablePattern(digits: String): Boolean {
-        if (digits == digits.reversed()) return true
-        val repeatingRun = Regex("(\\d)\\1{2,}").containsMatchIn(digits)
-        if (repeatingRun) return true
-        val pairEnding = digits.takeLast(4).let { it[0] == it[2] && it[1] == it[3] }
-        if (pairEnding) return true
-        return false
-    }
-
-    private fun describePattern(digits: String, maxFreq: Int, diffCount: Int): String = when {
-        digits.toSet().size == 1 -> "Royal Solid (All Same)"
-        digits == digits.reversed() -> "Palindrome • Diff $diffCount"
-        diffCount <= 2 -> "Ultra Rare (${maxFreq}x digit)"
-        diffCount <= 4 -> "VIP Repeat (${maxFreq}x digit)"
-        diffCount <= 6 -> "Lucky Repeat (${maxFreq}x digit)"
-        Regex("(\\d)\\1{2,}").containsMatchIn(digits) -> "Triple Run • Diff $diffCount"
-        else -> "Standard • Diff $diffCount"
+    private fun computeLongestConsecutiveRun(digits: String): Int {
+        if (digits.isEmpty()) return 0
+        var best = 1
+        var cur = 1
+        for (i in 1 until digits.length) {
+            if (digits[i] == digits[i - 1]) {
+                cur++
+                if (cur > best) best = cur
+            } else {
+                cur = 1
+            }
+        }
+        return best
     }
 
     /**
-     * Deterministically generates a valid 10-digit NORMAL Together Number for registration
-     * while avoiding collisions with [existingNumbers].
+     * Lower rank = rarer/stronger pattern (0 = GOLDEN, 9 = FREE) for consistent SQL sorting.
+     */
+    fun computeDifferenceCount(rawNumber: String): Int {
+        val digits = normalizeDigits(rawNumber)
+        if (digits.length != NUMBER_LENGTH) return -1
+        return classify(digits, forcePremiumTier = false).differenceCount
+    }
+
+    /**
+     * Deterministically generates a valid 10-digit FREE Together Number while avoiding collisions.
      */
     fun generateUniqueNormalNumber(seed: String = "", existingNumbers: Set<String> = emptySet()): String {
         if (seed.isNotBlank()) {
@@ -165,25 +211,25 @@ object TogetherNumberEngine {
                     append(v)
                 }
             }
-            if (candidate !in existingNumbers && computeDifferenceCount(candidate) >= 6) {
+            if (candidate !in existingNumbers && classify(candidate).category == TogetherNumberCategory.FREE) {
                 return candidate
             }
         }
-        repeat(50) {
-            val first = random.nextInt(9) + 1
-            val rest = buildString {
-                repeat(NUMBER_LENGTH - 1) { append(random.nextInt(10)) }
-            }
-            val candidate = "$first$rest"
-            if (candidate !in existingNumbers) return candidate
+        repeat(80) {
+            val pool = (0..9).toMutableList()
+            val firstIdx = pool.indexOfFirst { it != 0 }
+            val firstCandidates = (1..9).shuffled(random)
+            val first = firstCandidates.first()
+            pool.remove(first)
+            pool.shuffle(random)
+            val candidate = "$first${pool.joinToString("")}"
+            if (candidate !in existingNumbers && candidate.length == NUMBER_LENGTH) return candidate
         }
-        return "${random.nextInt(9) + 1}${System.currentTimeMillis().toString().takeLast(9)}"
+        return "1234567890"
     }
 
     /**
-     * Generates curated Free NORMAL 10-digit Together Numbers for initial backend catalog seeding.
-     * Every number is verified via [classify] with forcePremiumTier = false so only true NORMAL
-     * numbers (diffCount >= 7, no standout premium pattern) enter the Free pool.
+     * Generates curated Free 10-digit Together Numbers (all distinct random digits -> FREE tier).
      */
     fun generateSeedNormalCatalog(): List<NumberClassification> {
         val candidates = listOf(
@@ -191,7 +237,6 @@ object TogetherNumberEngine {
             "1029384756",
             "2143658709",
             "2468135790",
-            "2718281828",
             "3049586712",
             "3152637489",
             "3489120657",
@@ -199,7 +244,6 @@ object TogetherNumberEngine {
             "4128937506",
             "4268139570",
             "4581920367",
-            "4815162342",
             "5019283746",
             "5284910367",
             "5391827460",
@@ -224,39 +268,40 @@ object TogetherNumberEngine {
         )
         return candidates
             .map { classify(it, forcePremiumTier = false) }
-            .filter { it.category == TogetherNumberCategory.NORMAL }
+            .filter { it.category == TogetherNumberCategory.FREE }
             .distinctBy { it.number }
     }
 
     /**
-     * Generates curated premium candidate numbers across tiers strictly for backend/admin
-     * catalog seeding (real purchases are ALWAYS verified server-side via Cloud Functions).
+     * Generates curated premium candidate numbers across SILVER, GOLD, PLATINUM, and GOLDEN tiers.
      */
     fun generateSeedMarketplaceCatalog(): List<NumberClassification> {
         val candidates = listOf(
-            // Diamond (diff 0..2)
+            // GOLDEN (9–10 matching / full-number patterns)
             "9999999999",
             "7777777778",
             "8888888808",
+            "1212121212",
+            "1234554321",
+            "5555555550",
+            // PLATINUM (7–8 matching / multiple strong groups)
+            "1112223345",
+            "1113333987",
+            "1122334455",
             "1111111123",
             "5555555567",
             "4444202644",
-            // Platinum (diff 3..4)
             "5555555123",
+            "1112224567",
+            // GOLD (5–6 matching digits / strong repeated combinations)
             "9999991234",
             "7777772026",
             "2222221984",
             "3333336789",
-            "6666664509",
-            // Gold (diff 5..6)
             "8888812345",
             "6666901236",
-            "1111234567",
-            "7777024689",
             "9999123450",
-            "5555192837",
-            "4444135790",
-            // Silver (diff 7..9)
+            // SILVER (2–4 matching digits / simple repeats)
             "1123456789",
             "9000123456",
             "3141592653",
@@ -267,12 +312,13 @@ object TogetherNumberEngine {
             "6661239874"
         )
         return candidates
-            .map { classify(it, forcePremiumTier = true) }
+            .map { classify(it, forcePremiumTier = false) }
+            .filter { it.category != TogetherNumberCategory.FREE }
             .distinctBy { it.number }
     }
 
     /**
-     * Complete catalog (Free Normal + Paid Premium) for database seeding.
+     * Complete catalog (Free + Paid Premium) for database seeding.
      */
     fun generateAllSeedCatalog(): List<NumberClassification> =
         (generateSeedNormalCatalog() + generateSeedMarketplaceCatalog()).distinctBy { it.number }
@@ -283,6 +329,6 @@ object TogetherNumberEngine {
     }
 
     fun formatUsdOrFree(amount: Double, category: TogetherNumberCategory): String =
-        if (category == TogetherNumberCategory.NORMAL || amount <= 0.0) "FREE"
+        if (category == TogetherNumberCategory.FREE || amount <= 0.0) "FREE"
         else formatUsd(amount)
 }

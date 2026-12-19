@@ -188,13 +188,13 @@ object GoogleCredentialSignInHelper {
             )
         }
 
-        // Exchange ID token with Firebase Authentication so backend rules & claims align.
+        // Exchange ID token with Firebase Authentication so backend UID & security rules match 1:1.
         val firebaseResult = runCatching {
             val authCred = GoogleAuthProvider.getCredential(idToken, null)
             Firebase.auth.signInWithCredential(authCred).await()
         }
         val firebaseUser = firebaseResult.getOrNull()?.user
-        if (firebaseResult.isFailure) {
+        if (firebaseResult.isFailure || firebaseUser == null || firebaseUser.uid.isBlank()) {
             val ex = firebaseResult.exceptionOrNull()
             if (ex is CancellationException) throw ex
             Log.e(TAG, "Firebase Google credential exchange failed", ex)
@@ -203,14 +203,14 @@ object GoogleCredentialSignInHelper {
             if (msg.contains("API key not valid", ignoreCase = true)) {
                 return Result.failure(
                     IllegalStateException(
-                        "Firebase rejected the Android API key for Google Sign-In. Update app/google-services.json or remove API key restrictions in Google Cloud Console."
+                        "Firebase rejected the Android API key for Google Sign-In. Check app/google-services.json and API key restrictions in Google Cloud Console."
                     )
                 )
             }
             if (code == "ERROR_OPERATION_NOT_ALLOWED") {
                 return Result.failure(
                     IllegalStateException(
-                        "Google Sign-In provider is disabled in Firebase Console. Enable it under Authentication → Sign-in method, or use the direct email option below."
+                        "Google Sign-In provider is disabled in Firebase Console. Enable it under Authentication → Sign-in method."
                     )
                 )
             }
@@ -219,18 +219,16 @@ object GoogleCredentialSignInHelper {
         }
 
         val display = googleCred.displayName?.trim().orEmpty()
-            .ifBlank { firebaseUser?.displayName?.trim().orEmpty() }
+            .ifBlank { firebaseUser.displayName?.trim().orEmpty() }
             .ifBlank { email.substringBefore('@').replaceFirstChar(Char::uppercase) }
-        val sub = firebaseUser?.uid?.takeIf { it.isNotBlank() }
-            ?: ("g_" + CryptoManager.sha256Hex("GOOGLE_EMAIL:$email").take(20))
 
         return Result.success(
             GoogleAuthIdentity(
-                googleSub = sub,
+                googleSub = firebaseUser.uid,
                 email = email,
                 displayName = display,
-                photoUri = googleCred.profilePictureUri?.toString() ?: firebaseUser?.photoUrl?.toString(),
-                firebaseUid = firebaseUser?.uid
+                photoUri = googleCred.profilePictureUri?.toString() ?: firebaseUser.photoUrl?.toString(),
+                firebaseUid = firebaseUser.uid
             )
         )
     }
@@ -244,13 +242,13 @@ object GoogleCredentialSignInHelper {
         val webClientId = runCatching { context.getString(R.string.default_web_client_id) }.getOrNull().orEmpty()
         if (webClientId.isBlank()) {
             return Result.failure(
-                IllegalStateException("Google Sign-In is missing default_web_client_id. Use the direct Gmail option below.")
+                IllegalStateException("Google Sign-In is missing default_web_client_id from google-services.json.")
             )
         }
         if (webClientId.contains("placeholder", ignoreCase = true) || webClientId.startsWith("000000000000")) {
             return Result.failure(
                 IllegalStateException(
-                    "This APK was built with a placeholder google-services.json (no OAuth client). Use the direct Gmail option below, or commit real app/google-services.json and rebuild."
+                    "This APK was built with a placeholder google-services.json (no real OAuth client). Replace app/google-services.json and rebuild."
                 )
             )
         }
@@ -294,28 +292,28 @@ object GoogleCredentialSignInHelper {
             val detail = if (rawMsg.isNotBlank()) " ($rawMsg)" else ""
             Result.failure(
                 IllegalStateException(
-                    "Google Sign-In was cancelled by Play Services$detail.\nUse the direct Gmail option below to continue right now.\nAPK SHA-1: $sha1"
+                    "Google Sign-In was cancelled$detail. Check that Google Sign-In is enabled in Firebase Console, this account is listed under OAuth Consent Screen test users (if in Testing mode), and SHA-1 matches:\n$sha1"
                 )
             )
         } catch (e: NoCredentialException) {
             Log.w(TAG, "No Google account available on device", e)
             Result.failure(
-                IllegalStateException("No Google account found on this device. Use the direct Gmail option below or add a Google account in Android Settings.")
+                IllegalStateException("No Google account found on this device. Add a Google account in Android Settings and try again.")
             )
         } catch (e: GoogleIdTokenParsingException) {
             Log.e(TAG, "Invalid Google ID token", e)
-            Result.failure(IllegalStateException("Could not read Google account token. Use the direct Gmail option below."))
+            Result.failure(IllegalStateException("Could not verify Google account token. Please try signing in again."))
         } catch (e: GetCredentialException) {
             val sha1 = readSigningSha1(context)
             Log.e(TAG, "Credential Manager error (type=${e.type})", e)
             Result.failure(
                 IllegalStateException(
-                    "${e.localizedMessage ?: "Google Sign-In failed."} Use the direct Gmail option below.\nAPK SHA-1: $sha1"
+                    "${e.localizedMessage ?: "Google Sign-In failed."}\nAPK SHA-1: $sha1"
                 )
             )
         } catch (e: Exception) {
             Log.e(TAG, "Unexpected Google Sign-In error", e)
-            Result.failure(IllegalStateException(e.localizedMessage ?: "Google Sign-In failed. Use the direct Gmail option below."))
+            Result.failure(IllegalStateException(e.localizedMessage ?: "Google Sign-In failed."))
         }
     }
 
@@ -381,12 +379,12 @@ class AuthRepository(
 
     suspend fun checkNumberAvailability(rawNumber: String): NumberAvailabilityResult? {
         val dao = marketplaceDao ?: return null
-        return TogetherNumberRepository(accountDao, dao).checkLiveAvailability(rawNumber)
+        return TogetherNumberRepository(accountDao, dao, context).checkLiveAvailability(rawNumber)
     }
 
     suspend fun refreshNumberCatalog() {
         val dao = marketplaceDao ?: return
-        TogetherNumberRepository(accountDao, dao).refreshRemoteCatalogStatuses()
+        TogetherNumberRepository(accountDao, dao, context).refreshRemoteCatalogStatuses()
     }
 
     /**
@@ -447,7 +445,7 @@ class AuthRepository(
             val encryptedPrivateKey = KeystoreCryptoManager.sealWithKeystore(keyPair.privateKeyBase64)
             val now = System.currentTimeMillis()
             val existingListing = marketplaceDao?.getListing(cleanNumber)
-            val targetStatus = if (selectedCategory == TogetherNumberCategory.NORMAL) "SOLD" else "RESERVED"
+            val targetStatus = if (selectedCategory == TogetherNumberCategory.FREE) "SOLD" else "RESERVED"
             if (existingListing != null) {
                 if (existingListing.status != "AVAILABLE") {
                     return Result.failure(IllegalStateException("Together Number $cleanNumber is no longer available (${existingListing.status}). Choose another."))
@@ -510,7 +508,7 @@ class AuthRepository(
 
             // If user selected a Paid Premium number during registration, record a PENDING_VERIFICATION
             // Play Billing order instead of faking payment approval.
-            if (selectedCategory != TogetherNumberCategory.NORMAL && marketplaceDao != null) {
+            if (selectedCategory != TogetherNumberCategory.FREE && marketplaceDao != null) {
                 val resolvedPrice = marketplaceDao.getPricing(selectedCategory.name)?.priceUsd
                     ?: premiumPriceUsd.takeIf { it > 0.0 }
                     ?: selectedCategory.defaultPriceUsd
@@ -541,38 +539,39 @@ class AuthRepository(
     }
 
     /**
-     * Option 1: Continue with Gmail ID (authenticated via Google Sign-In / Credential Manager).
+     * Option 1: Continue with Gmail ID (authenticated via Google Sign-In + Firebase Auth).
+     * Safely links an existing legacy account when its registered email matches the verified Google
+     * account — preserving all existing chats, contacts, and Together Number without data loss.
      * Checks 2FA if enabled — returns [LoginOutcome.RequiresTwoFactor] before issuing a session.
      */
     suspend fun authenticateWithGmail(googleIdentity: GoogleAuthIdentity): LoginOutcome {
         val now = System.currentTimeMillis()
-        val account = findAccountByGoogle(googleIdentity)
+        val existing = findAccountByGoogle(googleIdentity)
             ?: return LoginOutcome.Failure("No TOGETHER account is linked to ${googleIdentity.email}. Switch to Create Account to register.")
 
-        if (account.lockedUntilMs > now) {
+        if (existing.lockedUntilMs > now) {
             return LoginOutcome.Failure(
-                "Account temporarily locked after repeated failed attempts. Try again in ${TotpAndSecurityManager.formatLockoutRemaining(account.lockedUntilMs, now)}.",
-                lockedUntilMs = account.lockedUntilMs
+                "Account temporarily locked after repeated failed attempts. Try again in ${TotpAndSecurityManager.formatLockoutRemaining(existing.lockedUntilMs, now)}.",
+                lockedUntilMs = existing.lockedUntilMs
             )
         }
+        val needsLink = (googleIdentity.googleSub.isNotBlank() && existing.googleSub != googleIdentity.googleSub) ||
+            existing.authMode != TogetherAuthMode.GOOGLE_AUTH.name ||
+            (!googleIdentity.photoUri.isNullOrBlank() && existing.photoUri != googleIdentity.photoUri)
+        val account = if (needsLink) {
+            val linked = existing.copy(
+                googleSub = googleIdentity.googleSub.ifBlank { existing.googleSub },
+                photoUri = googleIdentity.photoUri ?: existing.photoUri,
+                authMode = TogetherAuthMode.GOOGLE_AUTH.name,
+                updatedAtMs = now
+            )
+            accountDao.upsert(linked)
+            logActivity(linked.uid, LoginMethod.GMAIL.name, true, "Linked verified Google/Firebase identity")
+            linked
+        } else {
+            existing
+        }
         return finishPrimaryAuth(account, LoginMethod.GMAIL)
-    }
-
-    /**
-     * Option 1 Fallback: Login with registered Gmail address + Password.
-     * Ensures users are never locked out if Google Play Services cancels the account picker on device.
-     */
-    suspend fun authenticateWithGmailPassword(email: String, password: String): LoginOutcome {
-        val cleanEmail = normalizeEmailInput(email)
-        if (!isValidEmailAddress(cleanEmail)) {
-            return LoginOutcome.Failure("Enter a valid Gmail address.")
-        }
-        if (password.length < 6) {
-            return LoginOutcome.Failure("Password must be at least 6 characters.")
-        }
-        val account = accountDao.getByEmail(cleanEmail)
-            ?: return LoginOutcome.Failure("No TOGETHER account found for $cleanEmail. Switch to Create Account to register.")
-        return verifyPasswordAndContinue(account, password, LoginMethod.GMAIL)
     }
 
     /**

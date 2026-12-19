@@ -80,7 +80,7 @@ class TogetherAuthAnd2faTest {
             username = "alexr",
             password = "StrongPassword1!",
             selectedTogetherNumber = "01234",
-            selectedCategory = TogetherNumberCategory.NORMAL
+            selectedCategory = TogetherNumberCategory.FREE
         )
         assertTrue(badReg.isFailure)
 
@@ -91,7 +91,7 @@ class TogetherAuthAnd2faTest {
             username = "alexr",
             password = "StrongPassword1!",
             selectedTogetherNumber = "9123456780",
-            selectedCategory = TogetherNumberCategory.NORMAL
+            selectedCategory = TogetherNumberCategory.FREE
         )
         assertTrue(regResult.isSuccess)
         val created = regResult.getOrThrow()
@@ -120,7 +120,7 @@ class TogetherAuthAnd2faTest {
             username = "mayalin",
             password = "Password99!",
             selectedTogetherNumber = "9876543210",
-            selectedCategory = TogetherNumberCategory.NORMAL
+            selectedCategory = TogetherNumberCategory.FREE
         ).getOrThrow()
 
         // Enable 2FA via enrollment + first code verification
@@ -175,7 +175,7 @@ class TogetherAuthAnd2faTest {
             username = "samchen",
             password = "CorrectPassword!",
             selectedTogetherNumber = "9555123456",
-            selectedCategory = TogetherNumberCategory.NORMAL
+            selectedCategory = TogetherNumberCategory.FREE
         ).getOrThrow()
 
         repeat(4) {
@@ -200,12 +200,33 @@ class TogetherAuthAnd2faTest {
             username = "vipuser",
             password = "VipPassword!",
             selectedTogetherNumber = "9999999999",
-            selectedCategory = TogetherNumberCategory.DIAMOND,
+            selectedCategory = TogetherNumberCategory.GOLDEN,
             premiumPriceUsd = 180.77
         ).getOrThrow()
 
         val orders = db.numberMarketplaceDao().observeOrdersForUser(acc.uid)
         assertNotNull(orders)
-        assertEquals("DIAMOND", acc.togetherNumberCategory)
+        assertEquals("GOLDEN", acc.togetherNumberCategory)
+    }
+
+    @Test
+    fun `google sign-in safely links legacy account matching email without losing together number`() = runTest {
+        val legacyIdentity = GoogleAuthIdentity("old_sub_123", "legacy@gmail.com", "Legacy User", firebaseUid = "tg_legacy_123")
+        val legacyAcc = authRepo.completeGoogleRegistration(
+            googleIdentity = legacyIdentity,
+            displayName = "Legacy User",
+            username = "legacyuser",
+            password = "Password123!",
+            selectedTogetherNumber = "9456123780",
+            selectedCategory = TogetherNumberCategory.FREE
+        ).getOrThrow()
+
+        val verifiedFirebase = GoogleAuthIdentity("fb_real_uid_999", "legacy@gmail.com", "Legacy User", firebaseUid = "fb_real_uid_999")
+        val outcome = authRepo.authenticateWithGmail(verifiedFirebase)
+        assertTrue(outcome is LoginOutcome.Success)
+        val linked = (outcome as LoginOutcome.Success).account
+        assertEquals(legacyAcc.uid, linked.uid)
+        assertEquals("9456123780", linked.togetherNumber)
+        assertEquals("fb_real_uid_999", linked.googleSub)
     }
 }

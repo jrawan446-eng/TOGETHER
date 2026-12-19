@@ -772,6 +772,8 @@ class MainViewModel(
 
     // --- Status Updates ---
 
+    private var isPostingStatusInFlight = false
+
     fun postStatus(
         caption: String,
         mediaType: String,
@@ -782,36 +784,47 @@ class MainViewModel(
         visibility: String,
         allowedUids: List<String> = emptyList(),
         excludedUids: List<String> = emptyList(),
+        onError: (String) -> Unit = {},
         onSuccess: () -> Unit = {}
     ) {
+        if (isPostingStatusInFlight) return
+        isPostingStatusInFlight = true
         viewModelScope.launch {
-            val acc = myAccount.value ?: return@launch
-            val contactsList = engine.contactDao.getContacts(currentUserId).filter { !it.blocked }
-            val entity = StatusEntity(
-                id = "st_${UUID.randomUUID().toString().take(12)}",
-                ownerUid = currentUserId,
-                authorUid = currentUserId,
-                authorName = acc.displayName,
-                authorUsername = acc.username,
-                authorAvatarColorHex = acc.avatarColorHex,
-                mediaType = mediaType,
-                caption = caption,
-                imageBase64 = imageBase64,
-                videoUri = videoUri,
-                videoDurationMs = videoDurationMs,
-                bgColorHex = bgColorHex,
-                visibility = visibility,
-                allowedUidsCsv = allowedUids.toCsv(),
-                excludedUidsCsv = excludedUids.toCsv()
-            )
-            val targets = when (visibility) {
-                "ONLY_SHARE_WITH" -> allowedUids
-                "CONTACTS_EXCEPT" -> contactsList.map { it.contactUid }.filter { it !in excludedUids }
-                else -> contactsList.map { it.contactUid }
+            try {
+                val acc = myAccount.value ?: throw IllegalStateException("Profile not loaded yet. Please retry.")
+                val contactsList = engine.contactDao.getContacts(currentUserId).filter { !it.blocked }
+                val entity = StatusEntity(
+                    id = "st_${UUID.randomUUID().toString().take(12)}",
+                    ownerUid = currentUserId,
+                    authorUid = currentUserId,
+                    authorName = acc.displayName,
+                    authorUsername = acc.username,
+                    authorAvatarColorHex = acc.avatarColorHex,
+                    mediaType = mediaType,
+                    caption = caption,
+                    imageBase64 = imageBase64,
+                    videoUri = videoUri,
+                    videoDurationMs = videoDurationMs,
+                    bgColorHex = bgColorHex,
+                    visibility = visibility,
+                    allowedUidsCsv = allowedUids.toCsv(),
+                    excludedUidsCsv = excludedUids.toCsv()
+                )
+                val targets = when (visibility) {
+                    "ONLY_SHARE_WITH" -> allowedUids
+                    "CONTACTS_EXCEPT" -> contactsList.map { it.contactUid }.filter { it !in excludedUids }
+                    else -> contactsList.map { it.contactUid }
+                }
+                engine.broadcastStatus(entity, targets)
+                _bannerMessage.value = "Status posted successfully!"
+                onSuccess()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onError(e.localizedMessage ?: "Failed to upload status. Please try again.")
+            } finally {
+                isPostingStatusInFlight = false
             }
-            engine.broadcastStatus(entity, targets)
-            _bannerMessage.value = "Status shared locally & with P2P contacts"
-            onSuccess()
         }
     }
 

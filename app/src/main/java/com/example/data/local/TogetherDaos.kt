@@ -192,8 +192,8 @@ interface NumberMarketplaceDao {
         SELECT * FROM number_marketplace
         WHERE (
             :tierFilter = 'ALL'
-            OR (:tierFilter = 'FREE' AND category = 'NORMAL')
-            OR (:tierFilter = 'PAID' AND category != 'NORMAL')
+            OR (:tierFilter = 'FREE' AND (category = 'FREE' OR category = 'NORMAL'))
+            OR (:tierFilter = 'PAID' AND category != 'FREE' AND category != 'NORMAL')
         )
         AND (:category = 'ALL' OR category = :category)
         AND (:onlyAvailable = 0 OR status = 'AVAILABLE')
@@ -215,6 +215,9 @@ interface NumberMarketplaceDao {
         maxPriceUsd: Double,
         sortBy: String
     ): Flow<List<NumberMarketplaceEntity>>
+
+    @Query("SELECT * FROM number_marketplace")
+    suspend fun getAllListingsSnapshot(): List<NumberMarketplaceEntity>
 
     @Query("SELECT * FROM number_marketplace WHERE number = :number LIMIT 1")
     suspend fun getListing(number: String): NumberMarketplaceEntity?

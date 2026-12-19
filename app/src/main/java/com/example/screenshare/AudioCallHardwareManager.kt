@@ -1,7 +1,9 @@
 package com.example.screenshare
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.MediaRecorder
@@ -75,6 +77,8 @@ class AudioCallHardwareManager(context: Context) {
     private var segmentStartMs: Long = 0L
     private var recordingTickerJob: Job? = null
     private var playbackTickerJob: Job? = null
+    private var callAudioFocusRequest: AudioFocusRequest? = null
+    private var hasCallAudioFocus: Boolean = false
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -116,6 +120,7 @@ class AudioCallHardwareManager(context: Context) {
     fun setAudioRoute(route: AudioRoute, muted: Boolean = false) {
         _currentRoute.value = route
         try {
+            requestCallAudioFocus()
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             audioManager.isMicrophoneMute = muted
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -165,6 +170,50 @@ class AudioCallHardwareManager(context: Context) {
         }
     }
 
+    private fun requestCallAudioFocus() {
+        if (hasCallAudioFocus) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener { }
+                    .build()
+                val granted = audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                callAudioFocusRequest = req
+                hasCallAudioFocus = granted
+            } else {
+                @Suppress("DEPRECATION")
+                val granted = audioManager.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                hasCallAudioFocus = granted
+            }
+        } catch (e: Exception) {
+            Log.w("AudioCallHardware", "Audio focus request warning: ${e.message}")
+        }
+    }
+
+    private fun abandonCallAudioFocus() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                callAudioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+                callAudioFocusRequest = null
+            } else if (hasCallAudioFocus) {
+                @Suppress("DEPRECATION")
+                audioManager.abandonAudioFocus(null)
+            }
+        } catch (_: Exception) {
+        } finally {
+            hasCallAudioFocus = false
+        }
+    }
+
     fun resetCallAudio() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -177,6 +226,7 @@ class AudioCallHardwareManager(context: Context) {
             }
             audioManager.isMicrophoneMute = false
             audioManager.mode = AudioManager.MODE_NORMAL
+            abandonCallAudioFocus()
         } catch (_: Exception) {
         }
     }

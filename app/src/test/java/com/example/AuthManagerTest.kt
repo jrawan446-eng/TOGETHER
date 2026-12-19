@@ -94,7 +94,7 @@ class AuthManagerTest {
             username = "@Ali_Dev",
             password = "password123",
             selectedTogetherNumber = "9300123456",
-            selectedCategory = TogetherNumberCategory.NORMAL,
+            selectedCategory = TogetherNumberCategory.FREE,
             bio = "Testing Phone A"
         )
         assertTrue(regResult.isSuccess)

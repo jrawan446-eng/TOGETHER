@@ -78,7 +78,7 @@ class TogetherNumberSearchTest {
     fun seedCatalogContainsVerifiedFreeNormalAndAllPremiumTiers() {
         val normals = TogetherNumberEngine.generateSeedNormalCatalog()
         assertTrue(normals.isNotEmpty())
-        assertTrue(normals.all { it.category == TogetherNumberCategory.NORMAL && it.defaultPriceUsd == 0.0 })
+        assertTrue(normals.all { it.category == TogetherNumberCategory.FREE && it.defaultPriceUsd == 0.0 })
         assertTrue(normals.any { it.number == "1234567890" })
 
         val premiums = TogetherNumberEngine.generateSeedMarketplaceCatalog()
@@ -86,17 +86,17 @@ class TogetherNumberSearchTest {
         assertTrue(TogetherNumberCategory.SILVER in categories)
         assertTrue(TogetherNumberCategory.GOLD in categories)
         assertTrue(TogetherNumberCategory.PLATINUM in categories)
-        assertTrue(TogetherNumberCategory.DIAMOND in categories)
+        assertTrue(TogetherNumberCategory.GOLDEN in categories)
     }
 
     @Test
     fun roomSearchSupportsPartialMatchFiltersAndSorting() = runBlocking {
-        // Middle substring match ("456") finds both Free Normal and Paid Premium rows
+        // Middle substring match ("456") finds both Free and Paid Premium rows
         val middleMatches = numberRepo.searchNumbers(rawQuery = "456", tierFilter = NumberTierFilter.ALL).first()
         assertTrue(middleMatches.any { it.number == "1234567890" })
         assertTrue(middleMatches.any { it.number == "1123456789" })
 
-        // Free-only filter returns only NORMAL numbers at $0.00
+        // Free-only filter returns only FREE numbers at $0.00
         val freeOnly = numberRepo.searchNumbers(
             rawQuery = "",
             tierFilter = NumberTierFilter.FREE,
@@ -104,7 +104,7 @@ class TogetherNumberSearchTest {
             priceRange = NumberPriceRange.FREE_ONLY
         ).first()
         assertTrue(freeOnly.isNotEmpty())
-        assertTrue(freeOnly.all { it.category == "NORMAL" && it.priceUsd == 0.0 && it.status == "AVAILABLE" })
+        assertTrue(freeOnly.all { it.category == "FREE" && it.priceUsd == 0.0 && it.status == "AVAILABLE" })
 
         // Paid price-range filter UNDER_20 returns Silver & Gold only
         val under20 = numberRepo.searchNumbers(
@@ -117,13 +117,13 @@ class TogetherNumberSearchTest {
         assertTrue(under20.all { it.priceUsd in 0.01..19.99 })
         assertTrue(under20.zipWithNext().all { (a, b) -> a.priceUsd <= b.priceUsd })
 
-        // Sort highest price puts Diamond first
+        // Sort highest price puts Golden first
         val desc = numberRepo.searchNumbers(
             rawQuery = "",
             tierFilter = NumberTierFilter.PAID,
             sortOption = NumberSortOption.PRICE_DESC
         ).first()
-        assertEquals("DIAMOND", desc.first().category)
+        assertEquals("GOLDEN", desc.first().category)
 
         // Sort by pattern puts lowest differenceCount (rarest) first
         val pattern = numberRepo.searchNumbers(
@@ -143,11 +143,11 @@ class TogetherNumberSearchTest {
             username = "alice_one",
             password = "password123",
             selectedTogetherNumber = "1234567890",
-            selectedCategory = TogetherNumberCategory.NORMAL
+            selectedCategory = TogetherNumberCategory.FREE
         ).getOrThrow()
         assertEquals("1234567890", userA.togetherNumber)
 
-        // Free Normal number must disappear from available-only search immediately
+        // Free number must disappear from available-only search immediately
         val remainingFree = numberRepo.searchNumbers(
             rawQuery = "1234567890",
             tierFilter = NumberTierFilter.FREE,
@@ -155,25 +155,25 @@ class TogetherNumberSearchTest {
         ).first()
         assertTrue(remainingFree.isEmpty())
 
-        // Register user B attempting to claim the same Free Normal number must fail
+        // Register user B attempting to claim the same Free number must fail
         val dupFree = authRepo.completeGoogleRegistration(
             googleIdentity = GoogleAuthIdentity("sub_b", "b@gmail.com", "Bob"),
             displayName = "Bob",
             username = "bob_two",
             password = "password123",
             selectedTogetherNumber = "1234567890",
-            selectedCategory = TogetherNumberCategory.NORMAL
+            selectedCategory = TogetherNumberCategory.FREE
         )
         assertTrue(dupFree.isFailure)
 
-        // User B registers with another available Free Normal number, then reserves a Premium number
+        // User B registers with another available Free number, then reserves a Premium number
         val userB = authRepo.completeGoogleRegistration(
             googleIdentity = GoogleAuthIdentity("sub_b", "b@gmail.com", "Bob"),
             displayName = "Bob",
             username = "bob_two",
             password = "password123",
             selectedTogetherNumber = "1029384756",
-            selectedCategory = TogetherNumberCategory.NORMAL
+            selectedCategory = TogetherNumberCategory.FREE
         ).getOrThrow()
 
         val firstOrder = numberRepo.submitPremiumPurchaseOrder(userB.uid, "9999999999")
@@ -200,7 +200,7 @@ class TogetherNumberSearchTest {
             TogetherTheme(darkTheme = true) {
                 TogetherNumberMarketplaceScreen(
                     myTogetherNumber = "9876543210",
-                    myCategory = "NORMAL",
+                    myCategory = "FREE",
                     listings = listings,
                     pricingConfigs = pricing,
                     myOrders = emptyList(),
@@ -210,7 +210,7 @@ class TogetherNumberSearchTest {
                             number = raw,
                             valid = true,
                             available = true,
-                            category = TogetherNumberCategory.DIAMOND,
+                            category = TogetherNumberCategory.GOLDEN,
                             differenceCount = 0,
                             patternLabel = "Royal Solid",
                             priceUsd = 180.77,
@@ -238,5 +238,28 @@ class TogetherNumberSearchTest {
         composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("marketplace_buy_1234567890"))
         composeRule.onNodeWithTag("marketplace_buy_1234567890").assertIsDisplayed()
         composeRule.onAllNodesWithText("FREE", substring = false).onFirst().assertIsDisplayed()
+    }
+
+    @Test
+    fun reclassifyExistingCatalogUpgradesWronglyCategorizedNumbersAndPreservesOwnership() = runBlocking {
+        // Seed a wrongly categorized row marked SOLD to owner "uid_test"
+        db.numberMarketplaceDao().upsert(
+            com.example.data.local.NumberMarketplaceEntity(
+                number = "1112223345",
+                category = "SILVER",
+                differenceCount = 7,
+                patternLabel = "Old Wrong Label",
+                priceUsd = 3.62,
+                status = "SOLD",
+                ownerUid = "uid_test"
+            )
+        )
+        numberRepo.reclassifyExistingCatalog()
+        val updated = db.numberMarketplaceDao().getListing("1112223345")
+        assertNotNull(updated)
+        assertEquals("PLATINUM", updated!!.category)
+        assertEquals(54.23, updated.priceUsd, 0.001)
+        assertEquals("SOLD", updated.status)
+        assertEquals("uid_test", updated.ownerUid)
     }
 }

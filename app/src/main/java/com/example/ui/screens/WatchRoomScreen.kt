@@ -65,6 +65,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -516,11 +517,72 @@ private fun HardenedYouTubeEmbedView(
     positionSeconds: Int,
     modifier: Modifier = Modifier
 ) {
-    val embedUrl = remember(videoId, isPlaying, positionSeconds) {
-        val autoplay = if (isPlaying) 1 else 0
-        "https://www.youtube.com/embed/$videoId?playsinline=1&rel=0&autoplay=$autoplay&start=$positionSeconds"
+    val safeId = remember(videoId) {
+        videoId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.ifBlank { "aqz-KE-bpKQ" }
     }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var lastLoadedVideoId by remember { mutableStateOf("") }
+    var lastSentPlaying by remember { mutableStateOf<Boolean?>(null) }
+    var lastSentPositionSec by remember { mutableStateOf(-1) }
+
+    val htmlContent = remember(safeId) {
+        """
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+          <style>
+            html, body, #player { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+            #err { display: none; position: fixed; inset: 0; background: #101628; color: #fff; font-family: sans-serif;
+                   align-items: center; justify-content: center; text-align: center; padding: 16px; font-size: 13px; }
+          </style>
+        </head>
+        <body>
+          <div id="player"></div>
+          <div id="err">This YouTube video cannot be embedded by its owner. Choose another embeddable video URL or use Screen Share mode.</div>
+          <script>
+            var tag = document.createElement('script');
+            tag.src = "https://www.youtube.com/iframe_api";
+            document.head.appendChild(tag);
+            var player = null;
+            var ready = false;
+            var pendingPlay = ${if (isPlaying) "true" else "false"};
+            var pendingPos = ${positionSeconds.coerceAtLeast(0)};
+            function onYouTubeIframeAPIReady() {
+              player = new YT.Player('player', {
+                videoId: '$safeId',
+                playerVars: { playsinline: 1, rel: 0, enablejsapi: 1, origin: 'https://www.youtube.com', start: pendingPos },
+                events: {
+                  onReady: function() {
+                    ready = true;
+                    if (pendingPos > 0) { try { player.seekTo(pendingPos, true); } catch(e){} }
+                    try { if (pendingPlay) player.playVideo(); else player.pauseVideo(); } catch(e){}
+                  },
+                  onError: function(ev) {
+                    if (ev.data === 101 || ev.data === 150) {
+                      document.getElementById('err').style.display = 'flex';
+                    }
+                  }
+                }
+              });
+            }
+            window.__tgSync = function(shouldPlay, posSec) {
+              pendingPlay = shouldPlay;
+              pendingPos = posSec;
+              if (!ready || !player) return;
+              try {
+                var cur = player.getCurrentTime ? player.getCurrentTime() : posSec;
+                if (Math.abs(cur - posSec) > 3) {
+                  player.seekTo(posSec, true);
+                }
+                if (shouldPlay) player.playVideo(); else player.pauseVideo();
+              } catch(e) {}
+            };
+          </script>
+        </body>
+        </html>
+        """.trimIndent()
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -529,6 +591,18 @@ private fun HardenedYouTubeEmbedView(
                 destroy()
             }
             webViewRef = null
+        }
+    }
+
+    LaunchedEffect(safeId, isPlaying, positionSeconds, webViewRef) {
+        val wv = webViewRef ?: return@LaunchedEffect
+        if (lastLoadedVideoId != safeId) return@LaunchedEffect
+        val playChanged = lastSentPlaying != isPlaying
+        val posJumped = kotlin.math.abs(positionSeconds - lastSentPositionSec) > 3
+        if (playChanged || posJumped) {
+            lastSentPlaying = isPlaying
+            lastSentPositionSec = positionSeconds
+            wv.evaluateJavascript("window.__tgSync && window.__tgSync(${isPlaying}, ${positionSeconds.coerceAtLeast(0)});", null)
         }
     }
 
@@ -551,21 +625,29 @@ private fun HardenedYouTubeEmbedView(
                         val allowed = scheme == "https" && (
                             host.endsWith("youtube.com") ||
                                 host.endsWith("youtube-nocookie.com") ||
-                                host.endsWith("youtu.be")
+                                host.endsWith("youtu.be") ||
+                                host.endsWith("googlevideo.com") ||
+                                host.endsWith("ytimg.com")
                             )
                         return !allowed
                     }
                 }
-                loadUrl(embedUrl)
+                lastLoadedVideoId = safeId
+                lastSentPlaying = isPlaying
+                lastSentPositionSec = positionSeconds
+                loadDataWithBaseURL("https://www.youtube.com", htmlContent, "text/html", "UTF-8", null)
                 webViewRef = this
             }
         },
         update = { webView ->
-            if (webView.tag != embedUrl) {
-                webView.tag = embedUrl
-                webView.loadUrl(embedUrl)
+            if (lastLoadedVideoId != safeId) {
+                lastLoadedVideoId = safeId
+                lastSentPlaying = isPlaying
+                lastSentPositionSec = positionSeconds
+                webView.loadDataWithBaseURL("https://www.youtube.com", htmlContent, "text/html", "UTF-8", null)
             }
         },
         modifier = modifier
     )
 }
+

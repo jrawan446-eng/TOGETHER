@@ -44,7 +44,7 @@ service cloud.firestore {
              (!('phoneVerified' in data) || data.phoneVerified is bool) &&
              (!('discoverableByPhone' in data) || data.discoverableByPhone is bool) &&
              (!('togetherNumber' in data) || (data.togetherNumber is string && data.togetherNumber.matches('^[1-9][0-9]{9}$'))) &&
-             (!('togetherNumberCategory' in data) || data.togetherNumberCategory in ['NORMAL', 'SILVER', 'GOLD', 'PLATINUM', 'DIAMOND']) &&
+             (!('togetherNumberCategory' in data) || data.togetherNumberCategory in ['FREE', 'NORMAL', 'SILVER', 'GOLD', 'PLATINUM', 'GOLDEN', 'DIAMOND']) &&
              (!('twoFactorEnabled' in data) || data.twoFactorEnabled is bool) &&
              data.statusText is string && data.statusText.size() <= 140 &&
              data.lastSeenVisibility in ['EVERYONE', 'CONTACTS', 'NOBODY'] &&
@@ -761,7 +761,7 @@ service cloud.firestore {
     match /pricing_config/{category} {
       allow get, list: if isSignedIn();
       allow write: if isAdmin() &&
-                      category in ['SILVER', 'GOLD', 'PLATINUM', 'DIAMOND'] &&
+                      category in ['SILVER', 'GOLD', 'PLATINUM', 'GOLDEN', 'DIAMOND'] &&
                       incoming().priceUsd is number && incoming().priceUsd > 0 && incoming().priceUsd <= 100000;
     }
 

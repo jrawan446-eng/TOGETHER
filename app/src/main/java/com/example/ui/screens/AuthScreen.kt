@@ -148,8 +148,6 @@ fun AuthScreen(
     // Registration wizard state (Google -> Mandatory Together Number -> Username & Password)
     var regStep by remember { mutableIntStateOf(1) }
     var verifiedGoogle by remember { mutableStateOf<GoogleAuthIdentity?>(null) }
-    var regManualEmail by remember { mutableStateOf("") }
-    var regManualDisplayName by remember { mutableStateOf("") }
     var regNumberTier by remember { mutableStateOf("FREE") } // FREE or PREMIUM
     var freeSearchQuery by remember { mutableStateOf("") }
     var freeSortOption by remember { mutableStateOf(NumberSortOption.PATTERN) }
@@ -160,7 +158,7 @@ fun AuthScreen(
     var premiumSortOption by remember { mutableStateOf(NumberSortOption.PRICE_ASC) }
     var premiumCheckResult by remember { mutableStateOf<NumberAvailabilityResult?>(null) }
     var regSelectedNumber by remember { mutableStateOf("") }
-    var regSelectedCategory by remember { mutableStateOf(TogetherNumberCategory.NORMAL) }
+    var regSelectedCategory by remember { mutableStateOf(TogetherNumberCategory.FREE) }
     var regSelectedPriceUsd by remember { mutableStateOf(0.0) }
     var regDisplayName by remember { mutableStateOf("") }
     var regUsername by remember { mutableStateOf("") }
@@ -181,7 +179,7 @@ fun AuthScreen(
     val pricingMap = remember(pricingConfigs) { pricingConfigs.associateBy { it.category } }
     val resolvedPriceMap = remember(pricingMap) {
         buildMap<String, Double> {
-            TogetherNumberCategory.entries.filter { it != TogetherNumberCategory.NORMAL }.forEach { cat ->
+            TogetherNumberCategory.entries.filter { it != TogetherNumberCategory.FREE }.forEach { cat ->
                 put(cat.name, pricingMap[cat.name]?.priceUsd ?: cat.defaultPriceUsd)
             }
         }
@@ -190,12 +188,12 @@ fun AuthScreen(
         val cleanQ = TogetherNumberEngine.normalizeDigits(freeSearchQuery).take(10)
         marketplaceListings
             .filter { item ->
-                item.category.equals(TogetherNumberCategory.NORMAL.name, ignoreCase = true) &&
+                TogetherNumberCategory.fromNameOrNormal(item.category) == TogetherNumberCategory.FREE &&
                     item.status == "AVAILABLE" &&
                     item.number !in takenNumbers &&
                     (cleanQ.isEmpty() || item.number.contains(cleanQ))
             }
-            .map { it.copy(priceUsd = 0.0) }
+            .map { it.copy(category = TogetherNumberCategory.FREE.name, priceUsd = 0.0) }
             .let { list ->
                 when (freeSortOption) {
                     NumberSortOption.PATTERN -> list.sortedWith(compareBy<NumberMarketplaceEntity> { it.differenceCount }.thenBy { it.number })
@@ -215,11 +213,12 @@ fun AuthScreen(
     ) {
         val cleanQ = TogetherNumberEngine.normalizeDigits(premiumSearchQuery).take(10)
         marketplaceListings
-            .filter { !it.category.equals(TogetherNumberCategory.NORMAL.name, ignoreCase = true) }
+            .filter { TogetherNumberCategory.fromNameOrNormal(it.category) != TogetherNumberCategory.FREE }
             .map { item ->
-                val resolvedPrice = pricingMap[item.category]?.priceUsd ?: item.priceUsd
+                val cat = TogetherNumberCategory.fromNameOrNormal(item.category)
+                val resolvedPrice = pricingMap[cat.name]?.priceUsd ?: item.priceUsd
                 val effectiveStatus = if (item.number in takenNumbers && item.status == "AVAILABLE") "SOLD" else item.status
-                item.copy(priceUsd = resolvedPrice, status = effectiveStatus)
+                item.copy(category = cat.name, priceUsd = resolvedPrice, status = effectiveStatus)
             }
             .filter { item ->
                 val matchesCat = premiumCategoryFilter == "ALL" || item.category.equals(premiumCategoryFilter, ignoreCase = true)
@@ -420,9 +419,6 @@ fun AuthScreen(
                     selected = isCreateAccount,
                     onClick = {
                         isCreateAccount = true
-                        if (regManualEmail.isBlank() && gmailInput.isNotBlank()) {
-                            regManualEmail = gmailInput
-                        }
                         regStep = if (verifiedGoogle == null) 1 else regStep
                         errorMessage = null
                         infoMessage = null
@@ -593,51 +589,8 @@ fun AuthScreen(
                                 } else {
                                     Icon(Icons.Default.Email, contentDescription = null)
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Continue with Google One-Tap", style = MaterialTheme.typography.titleMedium)
+                                    Text("Continue with Google Account", style = MaterialTheme.typography.titleMedium)
                                 }
-                            }
-                            Spacer(modifier = Modifier.height(12.dp))
-                            HorizontalDivider()
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Text(
-                                text = "Or login with your Gmail ID and Account Password:",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            PasswordField(
-                                value = passwordInput,
-                                onValueChange = { passwordInput = it.take(64) },
-                                visible = passwordVisible,
-                                onToggleVisible = { passwordVisible = !passwordVisible },
-                                tag = "auth_gmail_password_input"
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            OutlinedButton(
-                                onClick = {
-                                    errorMessage = null
-                                    isLoading = true
-                                    scope.launch {
-                                        val outcome = authRepository.authenticateWithGmailPassword(gmailInput, passwordInput)
-                                        isLoading = false
-                                        when (outcome) {
-                                            is LoginOutcome.Success -> onAuthSuccess(outcome.account.uid)
-                                            is LoginOutcome.RequiresTwoFactor -> pendingTwoFactor = outcome.challenge
-                                            is LoginOutcome.Failure -> {
-                                                errorMessage = outcome.message
-                                                if (outcome.lockedUntilMs > 0L) lockedUntilMs = outcome.lockedUntilMs
-                                            }
-                                        }
-                                    }
-                                },
-                                enabled = !isLoading && !isLocked && gmailInput.isNotBlank() && passwordInput.length >= 6,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("auth_login_gmail_password_button")
-                            ) {
-                                Text("Login with Gmail ID & Password")
                             }
                             if (!errorMessage.isNullOrBlank()) {
                                 Spacer(modifier = Modifier.height(10.dp))
@@ -646,7 +599,7 @@ fun AuthScreen(
                                     color = CoralRose.copy(alpha = 0.14f),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Text(
                                             text = errorMessage.orEmpty(),
                                             style = MaterialTheme.typography.bodySmall,
@@ -654,16 +607,13 @@ fun AuthScreen(
                                         )
                                         TextButton(
                                             onClick = {
-                                                if (regManualEmail.isBlank() && gmailInput.isNotBlank()) {
-                                                    regManualEmail = gmailInput
-                                                }
                                                 isCreateAccount = true
                                                 regStep = if (verifiedGoogle == null) 1 else regStep
                                                 errorMessage = null
                                             },
                                             modifier = Modifier.testTag("auth_jump_register_direct")
                                         ) {
-                                            Text("New account? Register directly with Gmail →", color = AquaTeal)
+                                            Text("New user? Create Account with Google →", color = AquaTeal)
                                         }
                                     }
                                 }
@@ -899,74 +849,6 @@ fun AuthScreen(
                                         )
                                     }
                                 }
-
-                                Spacer(modifier = Modifier.height(14.dp))
-                                HorizontalDivider()
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Text(
-                                    text = "Google popup cancelled or not working on this device? Register directly with your Google email:",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = AquaTeal
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                OutlinedTextField(
-                                    value = regManualEmail,
-                                    onValueChange = { regManualEmail = it.trim().take(160) },
-                                    label = { Text("Your Google / Gmail ID") },
-                                    placeholder = { Text("name@gmail.com") },
-                                    leadingIcon = { Icon(Icons.Default.Email, contentDescription = null) },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth().testTag("reg_manual_email_input")
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                OutlinedTextField(
-                                    value = regManualDisplayName,
-                                    onValueChange = { regManualDisplayName = it.take(48) },
-                                    label = { Text("Your Display Name") },
-                                    leadingIcon = { Icon(Icons.Default.Person, contentDescription = null) },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth().testTag("reg_manual_name_input")
-                                )
-                                Spacer(modifier = Modifier.height(10.dp))
-                                OutlinedButton(
-                                    onClick = {
-                                        val clean = normalizeEmailInput(regManualEmail)
-                                        if (!isValidEmailAddress(clean)) {
-                                            errorMessage = "Please enter a valid Gmail address (e.g. name@gmail.com)."
-                                            return@OutlinedButton
-                                        }
-                                        val name = regManualDisplayName.trim().ifBlank { clean.substringBefore('@').replaceFirstChar(Char::uppercase) }
-                                        val identity = GoogleAuthIdentity(
-                                            googleSub = "g_" + CryptoManager.sha256Hex("GOOGLE_EMAIL:$clean").take(20),
-                                            email = clean,
-                                            displayName = name
-                                        )
-                                        scope.launch {
-                                            val existing = authRepository.findAccountByGoogle(identity)
-                                            if (existing != null) {
-                                                errorMessage = "This Gmail account is already registered. Switching to Login."
-                                                isCreateAccount = false
-                                                selectedLoginMethod = LoginMethod.GMAIL
-                                                gmailInput = clean
-                                            } else {
-                                                errorMessage = null
-                                                verifiedGoogle = identity
-                                                regDisplayName = name
-                                                regUsername = normalizeUsernameInput(clean.substringBefore('@')).take(20)
-                                                regStep = 2
-                                            }
-                                        }
-                                    },
-                                    enabled = regManualEmail.isNotBlank(),
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(48.dp)
-                                        .testTag("reg_manual_continue_button")
-                                ) {
-                                    Text("Verify Email & Choose Together Number")
-                                }
                             }
                         }
                     }
@@ -1025,7 +907,7 @@ fun AuthScreen(
                                     selectedTier = NumberTierFilter.FREE,
                                     onTierSelected = {},
                                     categoryOptions = emptyList(),
-                                    selectedCategory = TogetherNumberCategory.NORMAL.name,
+                                    selectedCategory = TogetherNumberCategory.FREE.name,
                                     onCategorySelected = {},
                                     priceMap = resolvedPriceMap,
                                     showPriceRangeFilter = false,
@@ -1049,7 +931,7 @@ fun AuthScreen(
                                         onAction = if (result.available && result.isFree) {
                                             {
                                                 regSelectedNumber = result.number
-                                                regSelectedCategory = TogetherNumberCategory.NORMAL
+                                                regSelectedCategory = TogetherNumberCategory.FREE
                                                 regSelectedPriceUsd = 0.0
                                             }
                                         } else null
@@ -1059,9 +941,9 @@ fun AuthScreen(
                                 if (availableNormalListings.isEmpty()) {
                                     Text(
                                         text = if (freeSearchQuery.isBlank()) {
-                                            "No free Normal numbers are currently available in the catalog."
+                                            "No free numbers are currently available in the catalog."
                                         } else {
-                                            "No available Free Normal numbers match \"$freeSearchQuery\"."
+                                            "No available Free numbers match \"$freeSearchQuery\"."
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1076,7 +958,7 @@ fun AuthScreen(
                                             actionLabel = "Select & Claim Free",
                                             onActionClick = {
                                                 regSelectedNumber = listing.number
-                                                regSelectedCategory = TogetherNumberCategory.NORMAL
+                                                regSelectedCategory = TogetherNumberCategory.FREE
                                                 regSelectedPriceUsd = 0.0
                                             },
                                             testTag = "reg_free_pick_${listing.number}"
@@ -1109,7 +991,7 @@ fun AuthScreen(
                                         premiumSearchQuery = it
                                         premiumCheckResult = null
                                     },
-                                    placeholder = "Search Silver, Gold, Platinum, Diamond",
+                                    placeholder = "Search Silver, Gold, Platinum, Golden",
                                     searchFieldTag = "reg_premium_search_input",
                                     clearButtonTag = "reg_premium_search_clear",
                                     checkButtonTag = "reg_premium_check_button",
@@ -1124,7 +1006,7 @@ fun AuthScreen(
                                     showTierFilter = false,
                                     selectedTier = NumberTierFilter.PAID,
                                     onTierSelected = {},
-                                    categoryOptions = listOf("ALL", "SILVER", "GOLD", "PLATINUM", "DIAMOND"),
+                                    categoryOptions = listOf("ALL", "SILVER", "GOLD", "PLATINUM", "GOLDEN"),
                                     selectedCategory = premiumCategoryFilter,
                                     onCategorySelected = { premiumCategoryFilter = it },
                                     priceMap = resolvedPriceMap,

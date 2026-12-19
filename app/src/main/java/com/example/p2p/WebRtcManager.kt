@@ -158,7 +158,38 @@ class WebRtcManager(
                 .setEnableInternalTracer(false)
                 .createInitializationOptions()
         )
-        val audioModule = JavaAudioDeviceModule.builder(appContext).createAudioDeviceModule()
+        val audioModule = JavaAudioDeviceModule.builder(appContext)
+            .setUseHardwareAcousticEchoCanceler(true)
+            .setUseHardwareNoiseSuppressor(true)
+            .setAudioRecordErrorCallback(object : JavaAudioDeviceModule.AudioRecordErrorCallback {
+                override fun onWebRtcAudioRecordInitError(errorMessage: String?) {
+                    Log.e(TAG, "AudioRecord init error: $errorMessage")
+                }
+                override fun onWebRtcAudioRecordStartError(
+                    errorCode: JavaAudioDeviceModule.AudioRecordStartErrorCode?,
+                    errorMessage: String?
+                ) {
+                    Log.e(TAG, "AudioRecord start error ($errorCode): $errorMessage")
+                }
+                override fun onWebRtcAudioRecordError(errorMessage: String?) {
+                    Log.e(TAG, "AudioRecord error: $errorMessage")
+                }
+            })
+            .setAudioTrackErrorCallback(object : JavaAudioDeviceModule.AudioTrackErrorCallback {
+                override fun onWebRtcAudioTrackInitError(errorMessage: String?) {
+                    Log.e(TAG, "AudioTrack init error: $errorMessage")
+                }
+                override fun onWebRtcAudioTrackStartError(
+                    errorCode: JavaAudioDeviceModule.AudioTrackStartErrorCode?,
+                    errorMessage: String?
+                ) {
+                    Log.e(TAG, "AudioTrack start error ($errorCode): $errorMessage")
+                }
+                override fun onWebRtcAudioTrackError(errorMessage: String?) {
+                    Log.e(TAG, "AudioTrack error: $errorMessage")
+                }
+            })
+            .createAudioDeviceModule()
         val created = PeerConnectionFactory.builder()
             .setAudioDeviceModule(audioModule)
             .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true))
@@ -172,7 +203,9 @@ class WebRtcManager(
     private fun buildIceServers(): List<PeerConnection.IceServer> {
         val list = mutableListOf(
             PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
+            PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
+            PeerConnection.IceServer.builder("stun:stun2.l.google.com:19302").createIceServer(),
+            PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer()
         )
         if (turnConfig.enabled && turnConfig.url.isNotBlank()) {
             list.add(
@@ -217,9 +250,14 @@ class WebRtcManager(
             return
         }
 
+        // Preserve early ICE candidates if they arrived for this same peer before the offer/PC started.
+        if (activePeerUid != peerUid) {
+            synchronized(pendingIceCandidates) {
+                pendingIceCandidates.clear()
+            }
+        }
         activePeerUid = peerUid
         remoteDescriptionSet = false
-        pendingIceCandidates.clear()
         closePeerConnectionOnly()
 
         val rtcConfig = PeerConnection.RTCConfiguration(buildIceServers()).apply {
@@ -300,6 +338,9 @@ class WebRtcManager(
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
 
             override fun onAddStream(stream: MediaStream?) {
+                stream?.audioTracks?.forEach { audioTrack ->
+                    try { audioTrack.setEnabled(true) } catch (_: Exception) {}
+                }
                 val track = stream?.videoTracks?.firstOrNull() ?: return
                 assignRemoteVideoTrack(track, stream.id.orEmpty())
             }
@@ -320,7 +361,9 @@ class WebRtcManager(
 
             override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
                 val track = receiver?.track()
-                if (track is VideoTrack) {
+                if (track is AudioTrack) {
+                    try { track.setEnabled(true) } catch (_: Exception) {}
+                } else if (track is VideoTrack) {
                     val streamId = mediaStreams?.firstOrNull()?.id.orEmpty()
                     assignRemoteVideoTrack(track, streamId)
                 }
@@ -672,21 +715,25 @@ class WebRtcManager(
         pc.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(sdp: SessionDescription?) {
                 if (sdp == null) return
-                pc.setLocalDescription(SimpleSdpObserver(), sdp)
-                scope.launch {
-                    val payload = JSONObject().put("sdp", sdp.description).toString()
-                    onSendSignalingEnvelope(
-                        peerUid,
-                        P2pEnvelope(
-                            packetId = "offer_${UUID.randomUUID()}",
-                            type = P2pPacketTypes.RTC_OFFER,
-                            senderUid = myUid,
-                            senderName = myName,
-                            targetUid = peerUid,
-                            payloadJson = payload
-                        )
-                    )
-                }
+                // Only dispatch RTC_OFFER after setLocalDescription actually succeeds.
+                pc.setLocalDescription(object : SimpleSdpObserver() {
+                    override fun onSetSuccess() {
+                        scope.launch {
+                            val payload = JSONObject().put("sdp", sdp.description).toString()
+                            onSendSignalingEnvelope(
+                                peerUid,
+                                P2pEnvelope(
+                                    packetId = "offer_${UUID.randomUUID()}",
+                                    type = P2pPacketTypes.RTC_OFFER,
+                                    senderUid = myUid,
+                                    senderName = myName,
+                                    targetUid = peerUid,
+                                    payloadJson = payload
+                                )
+                            )
+                        }
+                    }
+                }, sdp)
             }
         }, constraints)
     }
@@ -698,36 +745,54 @@ class WebRtcManager(
             ensureLocalMediaAfterPermission(enableAudio, enableVideo)
         }
         val pc = peerConnection ?: return
-        pc.setRemoteDescription(object : SimpleSdpObserver() {
-            override fun onSetSuccess() {
-                remoteDescriptionSet = true
-                flushPendingIce(pc)
-                val constraints = MediaConstraints().apply {
-                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
-                }
-                pc.createAnswer(object : SimpleSdpObserver() {
-                    override fun onCreateSuccess(answer: SessionDescription?) {
-                        if (answer == null) return
-                        pc.setLocalDescription(SimpleSdpObserver(), answer)
-                        scope.launch {
-                            val payload = JSONObject().put("sdp", answer.description).toString()
-                            onSendSignalingEnvelope(
-                                senderUid,
-                                P2pEnvelope(
-                                    packetId = "answer_${UUID.randomUUID()}",
-                                    type = P2pPacketTypes.RTC_ANSWER,
-                                    senderUid = myUid,
-                                    senderName = myName,
-                                    targetUid = senderUid,
-                                    payloadJson = payload
-                                )
-                            )
-                        }
+
+        val applyRemoteOffer: () -> Unit = {
+            pc.setRemoteDescription(object : SimpleSdpObserver() {
+                override fun onSetSuccess() {
+                    remoteDescriptionSet = true
+                    flushPendingIce(pc)
+                    val constraints = MediaConstraints().apply {
+                        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+                        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
                     }
-                }, constraints)
-            }
-        }, SessionDescription(SessionDescription.Type.OFFER, sdpText))
+                    pc.createAnswer(object : SimpleSdpObserver() {
+                        override fun onCreateSuccess(answer: SessionDescription?) {
+                            if (answer == null) return
+                            // Only dispatch RTC_ANSWER after setLocalDescription actually succeeds.
+                            pc.setLocalDescription(object : SimpleSdpObserver() {
+                                override fun onSetSuccess() {
+                                    scope.launch {
+                                        val payload = JSONObject().put("sdp", answer.description).toString()
+                                        onSendSignalingEnvelope(
+                                            senderUid,
+                                            P2pEnvelope(
+                                                packetId = "answer_${UUID.randomUUID()}",
+                                                type = P2pPacketTypes.RTC_ANSWER,
+                                                senderUid = myUid,
+                                                senderName = myName,
+                                                targetUid = senderUid,
+                                                payloadJson = payload
+                                            )
+                                        )
+                                    }
+                                }
+                            }, answer)
+                        }
+                    }, constraints)
+                }
+            }, SessionDescription(SessionDescription.Type.OFFER, sdpText))
+        }
+
+        // Glare guard: if we already have a local offer pending, rollback before applying remote offer.
+        if (pc.signalingState() == PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+            pc.setLocalDescription(object : SimpleSdpObserver() {
+                override fun onSetSuccess() {
+                    applyRemoteOffer()
+                }
+            }, SessionDescription(SessionDescription.Type.ROLLBACK, ""))
+        } else {
+            applyRemoteOffer()
+        }
     }
 
     fun handleIncomingAnswer(sdpText: String) {
@@ -841,6 +906,10 @@ class WebRtcManager(
     fun closeSession() {
         disconnectRestartJob?.cancel()
         disconnectRestartJob = null
+        synchronized(pendingIceCandidates) {
+            pendingIceCandidates.clear()
+        }
+        remoteDescriptionSet = false
         closePeerConnectionOnly()
         activePeerUid = ""
         _state.value = WebRtcSessionState()

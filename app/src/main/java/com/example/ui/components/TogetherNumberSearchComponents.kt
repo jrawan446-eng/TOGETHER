@@ -197,11 +197,12 @@ fun TogetherNumberFilterControls(
                 categoryOptions.forEach { cat ->
                     val label = if (cat == "ALL") {
                         "All Categories"
-                    } else if (cat == TogetherNumberCategory.NORMAL.name) {
-                        "Normal (FREE)"
+                    } else if (cat == TogetherNumberCategory.FREE.name || cat == "NORMAL") {
+                        "Free ($0.00)"
                     } else {
-                        val price = priceMap[cat] ?: TogetherNumberCategory.fromNameOrNormal(cat).defaultPriceUsd
-                        "${cat.lowercase().replaceFirstChar { it.uppercase() }} ${TogetherNumberEngine.formatUsd(price)}"
+                        val resolved = TogetherNumberCategory.fromNameOrNormal(cat)
+                        val price = priceMap[resolved.name] ?: resolved.defaultPriceUsd
+                        "${resolved.displayName} ${TogetherNumberEngine.formatUsd(price)}"
                     }
                     FilterChip(
                         selected = selectedCategory == cat,
@@ -335,7 +336,7 @@ fun TogetherNumberResultCard(
     testTag: String
 ) {
     val cat = TogetherNumberCategory.fromNameOrNormal(item.category)
-    val isFree = cat == TogetherNumberCategory.NORMAL || displayPriceUsd <= 0.0
+    val isFree = cat == TogetherNumberCategory.FREE || displayPriceUsd <= 0.0
     val accent = parseHexColorSafe(cat.badgeColorHex, ElectricIndigo)
     val isAvailable = item.status == "AVAILABLE"
     val borderColor = if (selected) EmeraldLive else accent.copy(alpha = 0.55f)
