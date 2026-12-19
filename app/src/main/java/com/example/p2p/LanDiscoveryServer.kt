@@ -3,6 +3,7 @@ package com.example.p2p
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -11,7 +12,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
@@ -21,6 +26,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 private const val TAG = "LanDiscoveryServer"
 private const val SERVICE_TYPE = "_together._tcp."
@@ -37,8 +43,10 @@ class LanDiscoveryServer(
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
+    private val resolveMutex = Mutex()
     private val running = AtomicBoolean(false)
 
+    private var multicastLock: WifiManager.MulticastLock? = null
     private var serverSocket: ServerSocket? = null
     private var localPort: Int = 0
     private var myCard: PeerIdentityCard? = null
@@ -53,15 +61,49 @@ class LanDiscoveryServer(
 
     fun start(identityCard: PeerIdentityCard) {
         myCard = identityCard
+        acquireMulticastLock()
         if (running.compareAndSet(false, true)) {
             startTcpServer()
+        } else if (localPort > 0) {
+            val updated = identityCard.copy(lanIp = getLocalIpv4Address(), lanPort = localPort)
+            myCard = updated
+            registerNsd(updated)
         }
-        registerNsd(identityCard)
         startNsdDiscovery()
     }
 
     fun updateIdentityCard(card: PeerIdentityCard) {
-        myCard = card
+        val port = localPort
+        val updated = if (port > 0) card.copy(lanIp = getLocalIpv4Address(), lanPort = port) else card
+        val usernameChanged = myCard?.username != updated.username
+        myCard = updated
+        if (port > 0 && (registrationListener == null || usernameChanged)) {
+            registerNsd(updated)
+        }
+    }
+
+    private fun acquireMulticastLock() {
+        try {
+            if (multicastLock == null) {
+                val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                multicastLock = wifi?.createMulticastLock("together_nsd_lock")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (multicastLock?.isHeld == false) {
+                multicastLock?.acquire()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        try {
+            if (multicastLock?.isHeld == true) {
+                multicastLock?.release()
+            }
+        } catch (_: Exception) {
+        }
     }
 
     fun getLocalIpv4Address(): String {
@@ -88,7 +130,11 @@ class LanDiscoveryServer(
                 val socket = ServerSocket(0)
                 serverSocket = socket
                 localPort = socket.localPort
-                myCard = myCard?.copy(lanIp = getLocalIpv4Address(), lanPort = localPort)
+                val updated = myCard?.copy(lanIp = getLocalIpv4Address(), lanPort = localPort)
+                myCard = updated
+                if (updated != null) {
+                    registerNsd(updated)
+                }
                 Log.i(TAG, "LAN P2P TCP server listening on port $localPort")
                 while (running.get() && !socket.isClosed) {
                     val client = try {
@@ -188,8 +234,9 @@ class LanDiscoveryServer(
         if (localPort <= 0) return
         unregisterNsd()
         try {
+            val cleanUser = card.username.replace(Regex("[^A-Za-z0-9_]"), "").ifBlank { "user" }
             val info = NsdServiceInfo().apply {
-                serviceName = "TOGETHER_${card.username.take(12)}_${card.uid.takeLast(4)}"
+                serviceName = "TOGETHER_${cleanUser.take(12)}_${card.uid.takeLast(4)}"
                 serviceType = SERVICE_TYPE
                 port = localPort
             }
@@ -213,20 +260,20 @@ class LanDiscoveryServer(
                 override fun onDiscoveryStarted(regType: String) {}
                 override fun onServiceFound(service: NsdServiceInfo) {
                     if (!service.serviceType.contains("_together")) return
-                    try {
-                        @Suppress("DEPRECATION")
-                        nsdManager.resolveService(service, object : NsdManager.ResolveListener {
-                            override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
-                            override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                    scope.launch {
+                        resolveMutex.withLock {
+                            val resolved = withTimeoutOrNull(3_000L) {
+                                resolveServiceOnce(service)
+                            }
+                            if (resolved != null) {
                                 @Suppress("DEPRECATION")
-                                val host = serviceInfo.host?.hostAddress ?: return
-                                val port = serviceInfo.port
+                                val host = resolved.host?.hostAddress ?: return@withLock
+                                val port = resolved.port
                                 if (port > 0 && !(host == getLocalIpv4Address() && port == localPort)) {
                                     fetchPeerCardOverLan(host, port)
                                 }
                             }
-                        })
-                    } catch (_: Exception) {
+                        }
                     }
                 }
                 override fun onServiceLost(service: NsdServiceInfo) {}
@@ -240,6 +287,24 @@ class LanDiscoveryServer(
             Log.w(TAG, "NSD discovery skipped: ${e.message}")
         }
     }
+
+    private suspend fun resolveServiceOnce(service: NsdServiceInfo): NsdServiceInfo? =
+        suspendCancellableCoroutine { cont ->
+            try {
+                @Suppress("DEPRECATION")
+                nsdManager.resolveService(service, object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                        if (cont.isActive) cont.resume(null)
+                    }
+
+                    override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                        if (cont.isActive) cont.resume(serviceInfo)
+                    }
+                })
+            } catch (_: Exception) {
+                if (cont.isActive) cont.resume(null)
+            }
+        }
 
     private fun unregisterNsd() {
         registrationListener?.let {
@@ -259,6 +324,7 @@ class LanDiscoveryServer(
         running.set(false)
         unregisterNsd()
         stopNsdDiscovery()
+        releaseMulticastLock()
         try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
     }

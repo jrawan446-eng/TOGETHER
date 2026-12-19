@@ -245,7 +245,7 @@ fun QrDiscoveryScreen(
                             PresenceAvatar(myCard.displayName, myCard.avatarColorHex, true, 56.dp)
                             Text(myCard.displayName, style = MaterialTheme.typography.titleLarge)
                             Text(
-                                text = "@${myCard.username} • ${myCard.uid}",
+                                text = "@${myCard.username} • #${myCard.togetherNumber.ifBlank { myCard.uid }}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = AquaTeal
                             )
@@ -499,7 +499,7 @@ fun QrDiscoveryScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "@${peer.username} • ${peer.uid}",
+                                text = "@${peer.username} • #${peer.togetherNumber.ifBlank { peer.uid }}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = AquaTeal,
                                 maxLines = 1,

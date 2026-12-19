@@ -133,7 +133,8 @@ fun ActiveCallScreen(
     onUpdateLayoutAndBandwidth: (String, String) -> Unit,
     onAddAnnotation: (String, String, String) -> Unit,
     onOpenWatchRoom: () -> Unit,
-    onOpenSharedAi: () -> Unit
+    onOpenSharedAi: () -> Unit,
+    onOpenWorkDocs: () -> Unit = {}
 ) {
     BackHandler(onBack = onMinimize)
 
@@ -748,8 +749,11 @@ fun ActiveCallScreen(
             IconButton(onClick = onOpenWatchRoom) {
                 Icon(Icons.Default.Movie, contentDescription = "Together Watch", tint = AmberGold)
             }
+            TextButton(onClick = onOpenWorkDocs, modifier = Modifier.testTag("call_open_work_docs")) {
+                Text("Docs", color = AquaTeal)
+            }
             TextButton(onClick = onOpenSharedAi) {
-                Text("Shared AI", color = Color(0xFFC084FC))
+                Text("AI", color = Color(0xFFC084FC))
             }
         }
 

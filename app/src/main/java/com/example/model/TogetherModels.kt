@@ -30,6 +30,10 @@ data class UserPrivate(
     val statusPrivacyMode: String = "CONTACTS",
     val statusExcludedUids: List<String> = emptyList(),
     val statusAllowedUids: List<String> = emptyList(),
+    val togetherNumber: String = "",
+    val togetherNumberCategory: String = "NORMAL",
+    val isAdmin: Boolean = false,
+    val twoFactorEnabled: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
@@ -49,6 +53,8 @@ data class PublicProfile(
     val phoneHash: String = "",
     val phoneMasked: String = "",
     val discoverableByPhone: Boolean = true,
+    val togetherNumber: String = "",
+    val togetherNumberCategory: String = "NORMAL",
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
 

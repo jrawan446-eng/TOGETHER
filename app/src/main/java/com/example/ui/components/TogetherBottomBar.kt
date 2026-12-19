@@ -23,9 +23,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ChatBubble
-import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.Devices
-import androidx.compose.material.icons.filled.DonutLarge
+import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.Workspaces
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -56,8 +56,8 @@ enum class TogetherTab(
     CHAT(R.string.nav_chat, Icons.Default.ChatBubble, "nav_chat"),
     CALLS(R.string.nav_calls, Icons.Default.Call, "nav_calls"),
     TOGETHER(R.string.nav_together, Icons.Default.Devices, "nav_together"),
-    STATUS(R.string.nav_status, Icons.Default.DonutLarge, "nav_status"),
-    CONTACTS(R.string.nav_contacts, Icons.Default.Contacts, "nav_contacts")
+    WORK(R.string.nav_work, Icons.Default.Workspaces, "nav_work"),
+    STREAM(R.string.nav_stream, Icons.Default.PlayCircle, "nav_stream")
 }
 
 @Composable
@@ -123,7 +123,7 @@ fun TogetherBottomBar(
                 // Clear spacing around the central elevated Together button
                 Spacer(modifier = Modifier.width(88.dp))
 
-                // Right Group: Status + Contacts
+                // Right Group: Together Work + Together Stream
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.36f),
@@ -139,15 +139,15 @@ fun TogetherBottomBar(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         SideNavItem(
-                            tab = TogetherTab.STATUS,
-                            selected = currentTab == TogetherTab.STATUS,
-                            onClick = { onSelectTab(TogetherTab.STATUS) },
+                            tab = TogetherTab.WORK,
+                            selected = currentTab == TogetherTab.WORK,
+                            onClick = { onSelectTab(TogetherTab.WORK) },
                             modifier = Modifier.weight(1f)
                         )
                         SideNavItem(
-                            tab = TogetherTab.CONTACTS,
-                            selected = currentTab == TogetherTab.CONTACTS,
-                            onClick = { onSelectTab(TogetherTab.CONTACTS) },
+                            tab = TogetherTab.STREAM,
+                            selected = currentTab == TogetherTab.STREAM,
+                            onClick = { onSelectTab(TogetherTab.STREAM) },
                             modifier = Modifier.weight(1f)
                         )
                     }

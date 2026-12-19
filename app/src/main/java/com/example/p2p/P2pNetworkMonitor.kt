@@ -62,11 +62,18 @@ class P2pNetworkMonitor(
         }
 
         override fun onLost(network: Network) {
-            _isOnline.value = false
-            _quotaSummary.value = _quotaSummary.value.copy(
-                isOnline = false,
-                transportLabel = "Offline (Messages Queued)"
-            )
+            val active = connectivityManager.activeNetwork
+            val nextNetwork = if (active != null && active != network) {
+                active
+            } else {
+                @Suppress("DEPRECATION")
+                connectivityManager.allNetworks.firstOrNull { candidate ->
+                    candidate != network &&
+                        connectivityManager.getNetworkCapabilities(candidate)
+                            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                }
+            }
+            refreshNetworkState(nextNetwork)
         }
     }
 

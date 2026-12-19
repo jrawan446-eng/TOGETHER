@@ -75,9 +75,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.core.KeystoreCryptoManager
+import com.example.data.AuthRepository
 import com.example.data.local.AppSettingsEntity
 import com.example.data.local.LocalAccountEntity
+import com.example.data.local.LoginActivityEntity
+import com.example.data.local.RecoveryCodeEntity
 import com.example.data.local.UsageMetricEntity
+import com.example.data.local.UserSessionEntity
 import com.example.model.UserPrivate
 import com.example.p2p.QuotaStatusSummary
 import com.example.ui.components.GlassCard
@@ -110,6 +114,10 @@ fun SettingsHubScreen(
     relayConnected: Boolean,
     lanPeerCount: Int,
     usageHistory: List<UsageMetricEntity>,
+    authRepository: AuthRepository,
+    recoveryCodes: List<RecoveryCodeEntity>,
+    activeSessions: List<UserSessionEntity>,
+    loginActivity: List<LoginActivityEntity>,
     onBack: () -> Unit,
     onEditProfile: () -> Unit,
     onOpenQrDiscovery: () -> Unit,
@@ -452,21 +460,34 @@ fun SettingsHubScreen(
                                     Spacer(modifier = Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(account.displayName, style = MaterialTheme.typography.titleLarge)
-                                        Text("@${account.username} • ${account.e164Phone}", style = MaterialTheme.typography.bodySmall, color = AquaTeal)
-                                        Text("Auth Mode: ${account.authMode}", style = MaterialTheme.typography.labelSmall)
+                                        Text(
+                                            "@${account.username} • #${account.togetherNumber.ifBlank { "Pending" }} (${account.togetherNumberCategory})",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = AquaTeal
+                                        )
+                                        Text(
+                                            account.email.ifBlank { "Google Account linked" },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
                                     }
                                 }
                                 Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    "2FA Status: ${if (account.totpEnabled) "Enabled (Google Authenticator)" else "Disabled (Optional)"}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (account.totpEnabled) EmeraldLive else AmberGold
+                                )
                                 Text("Global User ID: ${account.uid}", style = MaterialTheme.typography.bodySmall)
                                 Spacer(modifier = Modifier.height(10.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedButton(onClick = {
-                                        clipboard.setText(AnnotatedString(account.uid))
-                                        localStatusBanner = "Copied Global User ID."
+                                        clipboard.setText(AnnotatedString(account.togetherNumber.ifBlank { account.uid }))
+                                        localStatusBanner = "Copied Together Number."
                                     }, modifier = Modifier.weight(1f)) {
                                         Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Copy UID")
+                                        Text("Copy #")
                                     }
                                     Button(onClick = onOpenQrDiscovery, modifier = Modifier.weight(1f)) {
                                         Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -475,8 +496,17 @@ fun SettingsHubScreen(
                                     }
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = { section = SettingsSection.SECURITY },
+                                    modifier = Modifier.fillMaxWidth().testTag("account_open_security_button")
+                                ) {
+                                    Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Two-Step Verification & Security Settings")
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
                                 Button(onClick = onEditProfile, modifier = Modifier.fillMaxWidth()) {
-                                    Text("Edit Profile, Phone, Username & Photo")
+                                    Text("Edit Profile, Username & Photo")
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
                                 OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth()) {
@@ -544,20 +574,11 @@ fun SettingsHubScreen(
                                     )
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("Discoverable by Phone Hash", style = MaterialTheme.typography.bodyMedium)
-                                        Text("Allows peers with your number to discover your E2EE card.", style = MaterialTheme.typography.bodySmall)
-                                    }
-                                    Switch(
-                                        checked = cur.discoverableByPhone,
-                                        onCheckedChange = { onSaveProfile(cur.copy(discoverableByPhone = it)) }
-                                    )
-                                }
+                                Text(
+                                    text = "Identity uses your unique Together Number (#${cur.togetherNumber}) and @username. Mobile numbers are never used or shared.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AquaTeal
+                                )
                             }
                         }
                     }
@@ -591,6 +612,18 @@ fun SettingsHubScreen(
                 }
 
                 SettingsSection.SECURITY -> {
+                    if (account != null) {
+                        item {
+                            TwoFactorSecuritySection(
+                                account = account,
+                                authRepository = authRepository,
+                                recoveryCodes = recoveryCodes,
+                                activeSessions = activeSessions,
+                                loginActivity = loginActivity,
+                                onStatusMessage = { localStatusBanner = it }
+                            )
+                        }
+                    }
                     item {
                         GlassCard(accentBorder = EmeraldLive) {
                             Row(verticalAlignment = Alignment.CenterVertically) {

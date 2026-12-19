@@ -53,10 +53,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.example.R
 import com.example.core.UiState
 import com.example.model.ContactEntry
@@ -149,8 +149,8 @@ fun TogetherTabScreen(
                     .height(176.dp)
                     .clip(RoundedCornerShape(24.dp))
             ) {
-                Image(
-                    painter = painterResource(id = R.drawable.img_watch_cinema),
+                AsyncImage(
+                    model = R.drawable.img_watch_cinema,
                     contentDescription = "Together Watch and Collaboration Theater",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()

@@ -14,8 +14,18 @@ import com.example.data.local.ContactEntity
 import com.example.data.local.ExperienceRoomEntity
 import com.example.data.local.LocalAccountEntity
 import com.example.data.local.MessageEntity
+import com.example.data.local.NumberMarketplaceEntity
+import com.example.data.local.PricingConfigEntity
 import com.example.data.local.StatusEntity
 import com.example.data.local.TogetherDatabase
+import com.example.data.local.WatchChatMessageEntity
+import com.example.data.local.WorkDocumentEntity
+import com.example.data.local.WorkSpreadsheetEntity
+import com.example.data.local.WorkspaceFileEntity
+import com.example.core.DocumentCodec
+import com.example.core.SpreadsheetData
+import com.example.core.TogetherNumberCategory
+import com.example.core.TogetherNumberEngine
 import com.example.model.CallSession
 import com.example.model.PublicProfile
 import com.example.model.RemoteAnnotation
@@ -32,6 +42,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "TogetherP2pEngine"
 
@@ -59,6 +70,10 @@ class TogetherP2pEngine(
     val statusDao = db.statusDao()
     val experienceRoomDao = db.experienceRoomDao()
     val usageMetricDao = db.usageMetricDao()
+    val numberMarketplaceDao = db.numberMarketplaceDao()
+    val numberRepository = com.example.data.TogetherNumberRepository(accountDao, numberMarketplaceDao)
+    val workDao = db.workDao()
+    val adminAndStreamDao = db.adminAndStreamDao()
 
     val networkMonitor = P2pNetworkMonitor(appContext, usageMetricDao)
 
@@ -84,8 +99,15 @@ class TogetherP2pEngine(
 
     val nearbyLanPeers: StateFlow<Map<String, PeerIdentityCard>> = lanServer.nearbyPeers
     val relayConnected: StateFlow<Boolean> = signalingService.relayConnected
+    val lastRelayError: StateFlow<String?> = signalingService.lastRelayError
     val quotaSummary: StateFlow<QuotaStatusSummary> = networkMonitor.quotaSummary
     val webRtcState: StateFlow<WebRtcSessionState> = webRtcManager.state
+
+    private val discoveredPeerCards = ConcurrentHashMap<String, PeerIdentityCard>()
+    private val lastTypingSent = ConcurrentHashMap<String, Pair<Boolean, Long>>()
+
+    private val _lastDeliveryError = MutableStateFlow<String?>(null)
+    val lastDeliveryError: StateFlow<String?> = _lastDeliveryError.asStateFlow()
 
     private val _activeCallSession = MutableStateFlow<CallSession?>(null)
     val activeCallSession: StateFlow<CallSession?> = _activeCallSession.asStateFlow()
@@ -132,9 +154,14 @@ class TogetherP2pEngine(
             )
 
             statusDao.purgeExpired()
+            ensureSeededMarketplaceAndPricing()
             flushOfflineQueue()
             startPeriodicQueueMonitor()
         }
+    }
+
+    suspend fun ensureSeededMarketplaceAndPricing() {
+        numberRepository.ensureSeededCatalog()
     }
 
     private fun startPeriodicQueueMonitor() {
@@ -161,7 +188,9 @@ class TogetherP2pEngine(
         ecdhPublicKey = account.ecdhPublicKey,
         lanIp = lanServer.getLocalIpv4Address(),
         lanPort = lanServer.currentPort,
-        online = account.onlineStatus
+        online = account.onlineStatus,
+        togetherNumber = account.togetherNumber,
+        togetherNumberCategory = account.togetherNumberCategory
     )
 
     suspend fun getMyIdentityCard(): PeerIdentityCard? {
@@ -175,42 +204,63 @@ class TogetherP2pEngine(
         val myCard = getMyIdentityCard() ?: return emptyList()
         val results = linkedMapOf<String, PeerIdentityCard>()
 
-        // 1. Local contacts & LAN NSD peers
-        contactDao.searchContacts(activeUid, q.removePrefix("@")).forEach { c ->
+        // 1. Local accounts, contacts & LAN NSD peers (Together Number & username — no mobile numbers)
+        val cleanDigits = q.filter { it.isDigit() }
+        if (cleanDigits.length == 10 && q.none { it.isLetter() }) {
+            accountDao.getByTogetherNumber(cleanDigits)?.let { acc ->
+                results[acc.uid] = PeerIdentityCard(
+                    uid = acc.uid,
+                    username = acc.username,
+                    displayName = acc.displayName,
+                    phoneHash = "",
+                    phoneMasked = acc.togetherNumber,
+                    bio = acc.bio,
+                    avatarColorHex = acc.avatarColorHex,
+                    ecdhPublicKey = acc.ecdhPublicKey,
+                    online = acc.onlineStatus,
+                    togetherNumber = acc.togetherNumber,
+                    togetherNumberCategory = acc.togetherNumberCategory
+                )
+            }
+        }
+        contactDao.searchContacts(activeUid, q.removePrefix("@").removePrefix("#")).forEach { c ->
             results[c.contactUid] = PeerIdentityCard(
                 uid = c.contactUid,
                 username = c.username,
                 displayName = c.displayName,
-                phoneHash = c.phoneHash,
+                phoneHash = "",
                 phoneMasked = c.phoneMasked,
                 bio = c.bio,
                 avatarColorHex = c.avatarColorHex,
                 ecdhPublicKey = c.ecdhPublicKey,
                 lanIp = c.peerIp,
                 lanPort = c.peerPort,
-                online = c.online
+                online = c.online,
+                togetherNumber = c.phoneMasked
             )
         }
         nearbyLanPeers.value.values.forEach { card ->
+            discoveredPeerCards[card.uid] = card
             if (card.username.contains(q.removePrefix("@"), ignoreCase = true) ||
-                card.displayName.contains(q, ignoreCase = true)
+                card.displayName.contains(q, ignoreCase = true) ||
+                (cleanDigits.isNotBlank() && card.togetherNumber.contains(cleanDigits))
             ) {
                 results[card.uid] = card
             }
         }
 
-        // 2. Remote relay bucket discovery by @username or +phone
-        val digits = CountryCodes.normalizeDigits(q)
-        if (q.startsWith("+") || (digits.length >= 7 && q.none { it.isLetter() })) {
-            val normalized = if (q.startsWith("+")) "+$digits" else "+$digits"
-            val phoneHash = CryptoManager.sha256Hex(normalized)
-            signalingService.queryRemotePeerByPhoneHash(myCard, phoneHash)?.let { card ->
+        // 2. Remote relay bucket discovery by @username or Together Number hash
+        if (cleanDigits.length == 10 && q.none { it.isLetter() }) {
+            val tnHash = CryptoManager.sha256Hex("TN:$cleanDigits")
+            signalingService.queryRemotePeerByPhoneHash(myCard, tnHash)?.let { card ->
+                discoveredPeerCards[card.uid] = card
                 results[card.uid] = card
             }
         } else {
             val cleanUser = q.removePrefix("@").lowercase().filter { it.isLetterOrDigit() || it == '_' }
             if (cleanUser.length >= 3) {
                 signalingService.queryRemotePeerByUsername(myCard, cleanUser)?.let { card ->
+                    discoveredPeerCards[card.uid] = card
                     results[card.uid] = card
                 }
             }
@@ -218,10 +268,14 @@ class TogetherP2pEngine(
 
         return results.values
             .filter { it.uid != activeUid }
-            .map { it.toPublicProfile() }
+            .map { card ->
+                discoveredPeerCards[card.uid] = card
+                card.toPublicProfile()
+            }
     }
 
     suspend fun importPeerCard(card: PeerIdentityCard): ContactEntity {
+        discoveredPeerCards[card.uid] = card
         val myAccount = accountDao.getAccount(activeUid)
         val myPriv = myAccount?.let { KeystoreCryptoManager.unsealWithKeystore(it.ecdhPrivateKeyEnc) }.orEmpty()
         val sharedKeyHex = KeystoreCryptoManager.deriveSharedSecretHex(myPriv, card.ecdhPublicKey).orEmpty()
@@ -255,11 +309,30 @@ class TogetherP2pEngine(
         // Update shared key on any existing direct chat with this peer
         val directChatId = buildDirectChatId(activeUid, card.uid)
         chatDao.getChat(activeUid, directChatId)?.let { chat ->
-            if (sharedKeyHex.isNotBlank() && chat.sharedKeyHex != sharedKeyHex) {
+            if (sharedKeyHex.isNotBlank() && (chat.sharedKeyHex != sharedKeyHex || chat.e2eeFingerprint != fingerprint)) {
                 chatDao.upsertChat(chat.copy(sharedKeyHex = sharedKeyHex, e2eeFingerprint = fingerprint))
             }
         }
         return entity
+    }
+
+    suspend fun addContactFromProfile(profile: PublicProfile): ContactEntity {
+        val existingContact = contactDao.getContact(activeUid, profile.userId)
+        val cachedCard = discoveredPeerCards[profile.userId] ?: nearbyLanPeers.value[profile.userId]
+        val card = PeerIdentityCard(
+            uid = profile.userId,
+            username = profile.username.ifBlank { cachedCard?.username.orEmpty() },
+            displayName = profile.displayName.ifBlank { cachedCard?.displayName.orEmpty() },
+            phoneHash = profile.phoneHash.ifBlank { cachedCard?.phoneHash.orEmpty() },
+            phoneMasked = profile.phoneMasked.ifBlank { cachedCard?.phoneMasked.orEmpty() },
+            bio = profile.statusText.ifBlank { cachedCard?.bio.orEmpty() },
+            avatarColorHex = profile.avatarColorHex.ifBlank { cachedCard?.avatarColorHex ?: "#14B8A6" },
+            ecdhPublicKey = cachedCard?.ecdhPublicKey?.ifBlank { null } ?: existingContact?.ecdhPublicKey.orEmpty(),
+            lanIp = cachedCard?.lanIp?.ifBlank { null } ?: existingContact?.peerIp.orEmpty(),
+            lanPort = cachedCard?.lanPort?.takeIf { it > 0 } ?: (existingContact?.peerPort ?: 0),
+            online = profile.online
+        )
+        return importPeerCard(card)
     }
 
     fun buildDirectChatId(uidA: String, uidB: String): String =
@@ -267,21 +340,7 @@ class TogetherP2pEngine(
 
     suspend fun createOrOpenDirectChat(profile: PublicProfile): ChatThreadEntity {
         val myAcc = accountDao.getAccount(activeUid)
-        val existingContact = contactDao.getContact(activeUid, profile.userId)
-        val peerLan = nearbyLanPeers.value[profile.userId]
-        val card = PeerIdentityCard(
-            uid = profile.userId,
-            username = profile.username,
-            displayName = profile.displayName,
-            phoneHash = profile.phoneHash,
-            phoneMasked = profile.phoneMasked,
-            avatarColorHex = profile.avatarColorHex,
-            ecdhPublicKey = peerLan?.ecdhPublicKey ?: existingContact?.ecdhPublicKey.orEmpty(),
-            lanIp = peerLan?.lanIp ?: existingContact?.peerIp.orEmpty(),
-            lanPort = peerLan?.lanPort ?: (existingContact?.peerPort ?: 0),
-            online = profile.online
-        )
-        val savedContact = importPeerCard(card)
+        val savedContact = addContactFromProfile(profile)
         val chatId = buildDirectChatId(activeUid, profile.userId)
         val existing = chatDao.getChat(activeUid, chatId)
         if (existing != null) return existing
@@ -352,11 +411,7 @@ class TogetherP2pEngine(
 
         // Private AI messages remain strictly on-device!
         val isLocalOnly = isAiGenerated && aiVisibility == "PRIVATE"
-        val initialStatus = when {
-            isLocalOnly -> "SENT"
-            networkMonitor.isOnline.value -> "SENDING"
-            else -> "PENDING"
-        }
+        val initialStatus = if (isLocalOnly) "SENT" else "SENDING"
 
         val entity = MessageEntity(
             id = msgId,
@@ -397,18 +452,20 @@ class TogetherP2pEngine(
             )
         )
 
-        if (!isLocalOnly) {
+        val finalStatus = if (!isLocalOnly) {
             transmitMessageEntity(chat, entity, localFile)
+        } else {
+            initialStatus
         }
-        return entity
+        return entity.copy(deliveryStatus = finalStatus)
     }
 
-    private suspend fun transmitMessageEntity(chat: ChatThreadEntity, msg: MessageEntity, localFile: File? = null) {
-        val account = accountDao.getAccount(activeUid) ?: return
+    private suspend fun transmitMessageEntity(chat: ChatThreadEntity, msg: MessageEntity, localFile: File? = null): String {
+        val account = accountDao.getAccount(activeUid) ?: return "FAILED"
         val targets = chat.memberUidsCsv.fromCsv().filter { it != activeUid }
         if (targets.isEmpty()) {
             chatDao.updateDeliveryStatus(activeUid, msg.id, "SENT")
-            return
+            return "SENT"
         }
 
         val inlineSmallThumbnail = if (localFile != null && localFile.exists() && localFile.length() <= 40_000L) {
@@ -477,6 +534,7 @@ class TogetherP2pEngine(
 
         val nextStatus = if (anyDeliveredToNetwork) "SENT" else if (!networkMonitor.isOnline.value) "PENDING" else "FAILED"
         chatDao.updateDeliveryStatus(activeUid, msg.id, nextStatus)
+        return nextStatus
     }
 
     suspend fun retryFailedOrPendingMessage(msg: MessageEntity, resetRetries: Boolean = false) {
@@ -488,7 +546,8 @@ class TogetherP2pEngine(
     }
 
     suspend fun flushOfflineQueue() {
-        if (activeUid.isBlank() || !networkMonitor.isOnline.value) return
+        if (activeUid.isBlank()) return
+        signalingService.catchUpNow()
         val pending = chatDao.getPendingOutgoingMessages(activeUid)
         for (msg in pending) {
             if (msg.retryCount >= 6) continue
@@ -598,22 +657,43 @@ class TogetherP2pEngine(
     }
 
     suspend fun sendTypingIndicator(chat: ChatThreadEntity, typing: Boolean) {
+        val now = System.currentTimeMillis()
+        val prev = lastTypingSent[chat.id]
+        if (prev != null) {
+            if (!typing && !prev.first) return
+            if (typing && prev.first && (now - prev.second) < 4_000L) return
+        } else if (!typing) {
+            return
+        }
+        lastTypingSent[chat.id] = typing to now
+
         val account = accountDao.getAccount(activeUid) ?: return
         val payload = JSONObject().put("typing", typing).toString()
         chat.memberUidsCsv.fromCsv().filter { it != activeUid }.forEach { peerUid ->
-            dispatchEnvelope(
-                peerUid,
-                P2pEnvelope(
-                    packetId = "typing_${activeUid}_${System.currentTimeMillis()}",
-                    type = P2pPacketTypes.TYPING,
-                    senderUid = activeUid,
-                    senderName = account.displayName,
-                    targetUid = peerUid,
-                    chatId = chat.id,
-                    payloadJson = payload
-                ),
-                allowQueue = false
+            val env = P2pEnvelope(
+                packetId = "typing_${activeUid}_${now}_$peerUid",
+                type = P2pPacketTypes.TYPING,
+                senderUid = activeUid,
+                senderName = account.displayName,
+                targetUid = peerUid,
+                chatId = chat.id,
+                payloadJson = payload
             )
+            // Send typing over direct WebRTC/LAN first, only use relay if online
+            if (webRtcManager.sendOverDataChannel(peerUid, env)) {
+                return@forEach
+            }
+            val peer = discoveredPeerCards[peerUid] ?: nearbyLanPeers.value[peerUid]
+            val contact = contactDao.getContact(activeUid, peerUid)
+            val ip = peer?.lanIp?.ifBlank { null } ?: contact?.peerIp?.ifBlank { null }
+            val port = peer?.lanPort?.takeIf { it > 0 } ?: (contact?.peerPort?.takeIf { it > 0 } ?: 0)
+            if (!ip.isNullOrBlank() && port > 0 && lanServer.sendDirectLanEnvelope(ip, port, env)) {
+                return@forEach
+            }
+            if (networkMonitor.isOnline.value) {
+                val peerPubKey = peer?.ecdhPublicKey?.ifBlank { null } ?: contact?.ecdhPublicKey.orEmpty()
+                signalingService.sendEnvelopeToPeer(peerUid, env, peerPubKey)
+            }
         }
     }
 
@@ -1063,33 +1143,132 @@ class TogetherP2pEngine(
         }
     }
 
+    // --- Together Work & Stream Real-Time P2P Sync ---
+
+    suspend fun syncWorkDocument(doc: WorkDocumentEntity) {
+        workDao.upsertDocument(doc)
+        val account = accountDao.getAccount(activeUid) ?: return
+        val payload = JSONObject().apply {
+            put("id", doc.id)
+            put("workspaceId", doc.workspaceId)
+            put("title", doc.title)
+            put("contentJson", doc.contentJson)
+            put("memberUidsCsv", doc.memberUidsCsv)
+            put("roleMapJson", doc.roleMapJson)
+            put("versionNumber", doc.versionNumber)
+            put("updatedAtMs", doc.updatedAtMs)
+        }.toString()
+        doc.memberUidsCsv.fromCsv().filter { it != activeUid }.forEach { peerUid ->
+            dispatchEnvelope(
+                peerUid,
+                P2pEnvelope(
+                    packetId = "doc_${doc.id}_${doc.updatedAtMs}",
+                    type = P2pPacketTypes.DOC_SYNC,
+                    senderUid = activeUid,
+                    senderName = account.displayName,
+                    targetUid = peerUid,
+                    payloadJson = payload
+                ),
+                allowQueue = true
+            )
+        }
+    }
+
+    suspend fun syncWorkSpreadsheet(sheet: WorkSpreadsheetEntity) {
+        workDao.upsertSpreadsheet(sheet)
+        val account = accountDao.getAccount(activeUid) ?: return
+        val payload = JSONObject().apply {
+            put("id", sheet.id)
+            put("workspaceId", sheet.workspaceId)
+            put("title", sheet.title)
+            put("sheetJson", sheet.sheetJson)
+            put("memberUidsCsv", sheet.memberUidsCsv)
+            put("roleMapJson", sheet.roleMapJson)
+            put("versionNumber", sheet.versionNumber)
+            put("updatedAtMs", sheet.updatedAtMs)
+        }.toString()
+        sheet.memberUidsCsv.fromCsv().filter { it != activeUid }.forEach { peerUid ->
+            dispatchEnvelope(
+                peerUid,
+                P2pEnvelope(
+                    packetId = "sheet_${sheet.id}_${sheet.updatedAtMs}",
+                    type = P2pPacketTypes.SHEET_SYNC,
+                    senderUid = activeUid,
+                    senderName = account.displayName,
+                    targetUid = peerUid,
+                    payloadJson = payload
+                ),
+                allowQueue = true
+            )
+        }
+    }
+
+    suspend fun sendWatchChatMessage(roomId: String, memberUids: List<String>, text: String) {
+        val account = accountDao.getAccount(activeUid) ?: return
+        val clean = text.trim()
+        if (clean.isBlank()) return
+        val msg = WatchChatMessageEntity(
+            id = "wc_${UUID.randomUUID().toString().take(10)}",
+            roomId = roomId,
+            senderUid = activeUid,
+            senderName = account.displayName,
+            text = clean,
+            createdAtMs = System.currentTimeMillis()
+        )
+        adminAndStreamDao.insertWatchChat(msg)
+        val payload = JSONObject()
+            .put("id", msg.id)
+            .put("roomId", roomId)
+            .put("senderName", msg.senderName)
+            .put("text", msg.text)
+            .put("createdAtMs", msg.createdAtMs)
+            .toString()
+        memberUids.filter { it != activeUid }.forEach { peerUid ->
+            dispatchEnvelope(
+                peerUid,
+                P2pEnvelope(
+                    packetId = "wchat_${msg.id}",
+                    type = P2pPacketTypes.WATCH_CHAT,
+                    senderUid = activeUid,
+                    senderName = account.displayName,
+                    targetUid = peerUid,
+                    payloadJson = payload
+                ),
+                allowQueue = false
+            )
+        }
+    }
+
     // --- Transport Dispatch & Incoming Envelope Routing ---
 
     private suspend fun dispatchEnvelope(targetUid: String, envelope: P2pEnvelope, allowQueue: Boolean): Boolean {
         // 1. Try open WebRTC DataChannel
         if (webRtcManager.sendOverDataChannel(targetUid, envelope)) {
+            _lastDeliveryError.value = null
             networkMonitor.recordMessageSent(viaP2pDirect = true, bytes = envelope.toJsonString().length.toLong())
             return true
         }
         // 2. Try direct LAN IP/port socket
-        val peer = nearbyLanPeers.value[targetUid]
+        val peer = discoveredPeerCards[targetUid] ?: nearbyLanPeers.value[targetUid]
         val contact = contactDao.getContact(activeUid, targetUid)
         val ip = peer?.lanIp?.ifBlank { null } ?: contact?.peerIp?.ifBlank { null }
         val port = peer?.lanPort?.takeIf { it > 0 } ?: (contact?.peerPort?.takeIf { it > 0 } ?: 0)
         if (!ip.isNullOrBlank() && port > 0) {
             if (lanServer.sendDirectLanEnvelope(ip, port, envelope)) {
+                _lastDeliveryError.value = null
                 networkMonitor.recordMessageSent(viaP2pDirect = true, bytes = envelope.toJsonString().length.toLong())
                 return true
             }
         }
-        // 3. Fallback to ECDH/E2EE zero-storage relay (ntfy.sh / custom WSS)
-        if (!networkMonitor.isOnline.value && allowQueue) {
-            return false
-        }
+        // 3. Always attempt ECDH/E2EE zero-storage relay (ntfy.sh / custom WSS) instead of short-circuiting on isOnline
         val peerPubKey = peer?.ecdhPublicKey?.ifBlank { null } ?: contact?.ecdhPublicKey.orEmpty()
         val relayed = signalingService.sendEnvelopeToPeer(targetUid, envelope, peerPubKey)
         if (relayed) {
+            _lastDeliveryError.value = null
             networkMonitor.recordMessageSent(viaP2pDirect = false, bytes = envelope.toJsonString().length.toLong())
+        } else {
+            _lastDeliveryError.value = signalingService.lastRelayError.value
+                ?: if (allowQueue) "Relay unreachable. Message queued for retry." else "Unable to reach peer."
         }
         return relayed
     }
@@ -1109,6 +1288,10 @@ class TogetherP2pEngine(
         val obj = try { JSONObject(env.payloadJson) } catch (_: Exception) { JSONObject() }
 
         when (env.type) {
+            P2pPacketTypes.DISCOVERY_BEACON -> {
+                val beaconCard = PeerIdentityCard.fromJson(env.payloadJson) ?: return
+                importPeerCard(beaconCard)
+            }
             P2pPacketTypes.CHAT_MESSAGE -> handleIncomingChatMessage(env, obj)
             P2pPacketTypes.DELIVERY_ACK -> handleIncomingDeliveryAck(env, obj)
             P2pPacketTypes.MSG_EDIT -> {
@@ -1301,6 +1484,89 @@ class TogetherP2pEngine(
                 tokens.add("$emoji ($reactorName)")
                 statusDao.upsert(cur.copy(reactionSummary = tokens.joinToString(" • ")))
             }
+            P2pPacketTypes.DOC_SYNC -> {
+                val id = obj.optString("id")
+                if (id.isBlank()) return
+                val existing = workDao.getDocument(activeUid, id)
+                val incomingBlocks = DocumentCodec.decode(obj.optString("contentJson", "[]"))
+                val mergedBlocks = if (existing != null) {
+                    DocumentCodec.mergeBlocks(DocumentCodec.decode(existing.contentJson), incomingBlocks)
+                } else incomingBlocks
+                workDao.upsertDocument(
+                    WorkDocumentEntity(
+                        id = id,
+                        ownerUid = activeUid,
+                        workspaceId = obj.optString("workspaceId", ""),
+                        title = obj.optString("title", existing?.title ?: "Shared Document"),
+                        contentJson = DocumentCodec.encode(mergedBlocks),
+                        memberUidsCsv = obj.optString("memberUidsCsv", listOf(activeUid, env.senderUid).toCsv()),
+                        roleMapJson = obj.optString("roleMapJson", "{}"),
+                        syncStatus = "SYNCED_P2P",
+                        versionNumber = maxOf(existing?.versionNumber ?: 1, obj.optInt("versionNumber", 1)),
+                        updatedAtMs = maxOf(existing?.updatedAtMs ?: 0L, obj.optLong("updatedAtMs", System.currentTimeMillis()))
+                    )
+                )
+            }
+            P2pPacketTypes.SHEET_SYNC -> {
+                val id = obj.optString("id")
+                if (id.isBlank()) return
+                val existing = workDao.getSpreadsheet(activeUid, id)
+                val incomingSheet = SpreadsheetData.fromJson(obj.optString("sheetJson", "{}"))
+                val merged = if (existing != null) {
+                    SpreadsheetData.mergeLww(SpreadsheetData.fromJson(existing.sheetJson), incomingSheet)
+                } else incomingSheet
+                workDao.upsertSpreadsheet(
+                    WorkSpreadsheetEntity(
+                        id = id,
+                        ownerUid = activeUid,
+                        workspaceId = obj.optString("workspaceId", ""),
+                        title = obj.optString("title", existing?.title ?: "Shared Spreadsheet"),
+                        sheetJson = merged.toJsonString(),
+                        memberUidsCsv = obj.optString("memberUidsCsv", listOf(activeUid, env.senderUid).toCsv()),
+                        roleMapJson = obj.optString("roleMapJson", "{}"),
+                        syncStatus = "SYNCED_P2P",
+                        versionNumber = maxOf(existing?.versionNumber ?: 1, obj.optInt("versionNumber", 1)),
+                        updatedAtMs = maxOf(existing?.updatedAtMs ?: 0L, obj.optLong("updatedAtMs", System.currentTimeMillis()))
+                    )
+                )
+            }
+            P2pPacketTypes.WATCH_CHAT -> {
+                val id = obj.optString("id").ifBlank { "wc_${UUID.randomUUID().toString().take(8)}" }
+                val roomId = obj.optString("roomId")
+                val text = obj.optString("text")
+                if (roomId.isNotBlank() && text.isNotBlank()) {
+                    adminAndStreamDao.insertWatchChat(
+                        WatchChatMessageEntity(
+                            id = id,
+                            roomId = roomId,
+                            senderUid = env.senderUid,
+                            senderName = obj.optString("senderName", env.senderName),
+                            text = text.take(500),
+                            createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis())
+                        )
+                    )
+                }
+            }
+            P2pPacketTypes.FILE_META -> {
+                val id = obj.optString("id")
+                val fileName = obj.optString("fileName")
+                if (id.isNotBlank() && fileName.isNotBlank()) {
+                    workDao.upsertFile(
+                        WorkspaceFileEntity(
+                            id = id,
+                            ownerUid = activeUid,
+                            workspaceId = obj.optString("workspaceId", ""),
+                            fileName = fileName,
+                            mimeType = obj.optString("mimeType", "application/octet-stream"),
+                            sizeBytes = obj.optLong("sizeBytes", 0L),
+                            folderName = obj.optString("folderName", "Shared"),
+                            uploaderUid = env.senderUid,
+                            memberUidsCsv = obj.optString("memberUidsCsv", listOf(activeUid, env.senderUid).toCsv()),
+                            updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis())
+                        )
+                    )
+                }
+            }
         }
     }
 
@@ -1311,12 +1577,27 @@ class TogetherP2pEngine(
         val ip = env.senderLanIp.ifBlank { existing?.peerIp.orEmpty() }
         val port = if (env.senderLanPort > 0) env.senderLanPort else (existing?.peerPort ?: 0)
         val fp = if (pubKey.isNotBlank()) KeystoreCryptoManager.formatPublicKeyFingerprint(pubKey) else existing?.verifiedFingerprint.orEmpty()
+        val resolvedUsername = env.senderUsername.ifBlank { existing?.username ?: env.senderUid.take(8) }
+        val resolvedName = env.senderName.ifBlank { existing?.displayName ?: "Peer" }
+        discoveredPeerCards[env.senderUid] = PeerIdentityCard(
+            uid = env.senderUid,
+            username = resolvedUsername,
+            displayName = resolvedName,
+            phoneHash = existing?.phoneHash.orEmpty(),
+            phoneMasked = existing?.phoneMasked.orEmpty(),
+            bio = existing?.bio.orEmpty(),
+            avatarColorHex = existing?.avatarColorHex ?: "#14B8A6",
+            ecdhPublicKey = pubKey,
+            lanIp = ip,
+            lanPort = port,
+            online = true
+        )
         contactDao.upsert(
             ContactEntity(
                 ownerUid = activeUid,
                 contactUid = env.senderUid,
-                username = env.senderUsername.ifBlank { existing?.username ?: env.senderUid.take(8) },
-                displayName = env.senderName.ifBlank { existing?.displayName ?: "Peer" },
+                username = resolvedUsername,
+                displayName = resolvedName,
                 e164Phone = existing?.e164Phone.orEmpty(),
                 phoneMasked = existing?.phoneMasked.orEmpty(),
                 phoneHash = existing?.phoneHash.orEmpty(),
@@ -1338,7 +1619,7 @@ class TogetherP2pEngine(
             val sharedKeyHex = KeystoreCryptoManager.deriveSharedSecretHex(myPriv, pubKey).orEmpty()
             val directChatId = buildDirectChatId(activeUid, env.senderUid)
             chatDao.getChat(activeUid, directChatId)?.let { chat ->
-                if (sharedKeyHex.isNotBlank() && chat.sharedKeyHex != sharedKeyHex) {
+                if (sharedKeyHex.isNotBlank() && (chat.sharedKeyHex != sharedKeyHex || chat.e2eeFingerprint != fp)) {
                     chatDao.upsertChat(chat.copy(sharedKeyHex = sharedKeyHex, e2eeFingerprint = fp))
                 }
             }
@@ -1454,6 +1735,10 @@ class TogetherP2pEngine(
                 type = P2pPacketTypes.DELIVERY_ACK,
                 senderUid = activeUid,
                 senderName = myAcc.displayName,
+                senderUsername = myAcc.username,
+                senderPublicKey = myAcc.ecdhPublicKey,
+                senderLanIp = lanServer.getLocalIpv4Address(),
+                senderLanPort = lanServer.currentPort,
                 targetUid = env.senderUid,
                 chatId = chatId,
                 payloadJson = ackPayload
@@ -1583,5 +1868,7 @@ fun PeerIdentityCard.toPublicProfile(): PublicProfile = PublicProfile(
     avatarColorHex = avatarColorHex,
     phoneHash = phoneHash,
     phoneMasked = phoneMasked,
-    discoverableByPhone = phoneHash.isNotBlank()
+    discoverableByPhone = phoneHash.isNotBlank(),
+    togetherNumber = togetherNumber,
+    togetherNumberCategory = togetherNumberCategory
 )

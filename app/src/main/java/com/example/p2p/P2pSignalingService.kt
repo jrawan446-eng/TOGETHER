@@ -3,6 +3,7 @@ package com.example.p2p
 import android.util.Log
 import com.example.core.CryptoManager
 import com.example.core.KeystoreCryptoManager
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -13,6 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,7 +24,9 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "P2pSignalingService"
 private const val DEFAULT_NTFY_BASE = "https://ntfy.sh"
@@ -41,23 +45,40 @@ class P2pSignalingService(
     private val onEnvelopeReceived: suspend (P2pEnvelope) -> Unit
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
+
+    private val wsClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(25, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     private val seenPacketIds = Collections.synchronizedSet(linkedSetOf<String>())
-    private val activeSockets = mutableListOf<WebSocket>()
+    private val activeSockets = Collections.synchronizedList(mutableListOf<WebSocket>())
+    private val sessionGeneration = AtomicLong(0L)
+    private val pendingDiscoveryWaiters = ConcurrentHashMap<String, MutableList<CompletableDeferred<PeerIdentityCard>>>()
+
     private var reconnectJob: Job? = null
     private var currentUid: String = ""
     private var currentCard: PeerIdentityCard? = null
+    private var currentUsernameLookupKey: String = ""
+    private var currentPhoneHashLookupKey: String? = null
     private var myPrivateKeyBase64: String = ""
     private var signalingBaseUrl: String = DEFAULT_NTFY_BASE
     private var customWsUrl: String = ""
 
     private val _relayConnected = MutableStateFlow(false)
     val relayConnected: StateFlow<Boolean> = _relayConnected.asStateFlow()
+
+    private val _lastRelayError = MutableStateFlow<String?>(null)
+    val lastRelayError: StateFlow<String?> = _lastRelayError.asStateFlow()
 
     fun start(
         myCard: PeerIdentityCard,
@@ -68,12 +89,17 @@ class P2pSignalingService(
     ) {
         currentUid = myCard.uid
         currentCard = myCard
+        currentUsernameLookupKey = usernameLookupKey
+        currentPhoneHashLookupKey = phoneHashLookupKey
         if (myPrivateKeyBase64.isNotBlank()) {
             this.myPrivateKeyBase64 = myPrivateKeyBase64
         }
         customWsUrl = customSignalingUrl.trim()
         signalingBaseUrl = if (customWsUrl.startsWith("http")) customWsUrl.trimEnd('/') else DEFAULT_NTFY_BASE
 
+        reconnectJob?.cancel()
+        reconnectJob = null
+        val gen = sessionGeneration.incrementAndGet()
         stopSockets()
 
         val relayTopic = KeystoreCryptoManager.deriveRelayTopic(myCard.uid)
@@ -88,7 +114,8 @@ class P2pSignalingService(
         }
 
         topics.forEach { topic ->
-            subscribeTopic(topic, since = if (topic == relayTopic) "12h" else "10m")
+            val isPrimary = topic == relayTopic
+            subscribeTopic(topic, since = if (isPrimary) "12h" else "10m", isPrimary = isPrimary, generation = gen)
         }
 
         scope.launch {
@@ -99,6 +126,13 @@ class P2pSignalingService(
 
     fun updateIdentityCard(card: PeerIdentityCard) {
         currentCard = card
+    }
+
+    suspend fun catchUpNow() {
+        val card = currentCard ?: return
+        if (currentUid.isBlank()) return
+        val relayTopic = KeystoreCryptoManager.deriveRelayTopic(card.uid)
+        pollRelayInboxOnce(relayTopic, card)
     }
 
     suspend fun publishIdentityBeacon(
@@ -135,25 +169,68 @@ class P2pSignalingService(
         }
     }
 
+    private fun registerWaiter(key: String): CompletableDeferred<PeerIdentityCard> {
+        val deferred = CompletableDeferred<PeerIdentityCard>()
+        val list = pendingDiscoveryWaiters.getOrPut(key) { Collections.synchronizedList(mutableListOf()) }
+        list.add(deferred)
+        return deferred
+    }
+
+    private fun removeWaiter(key: String, deferred: CompletableDeferred<PeerIdentityCard>) {
+        pendingDiscoveryWaiters[key]?.remove(deferred)
+    }
+
+    private fun notifyDiscoveryWaiters(card: PeerIdentityCard) {
+        val uKey = "u:${card.username.lowercase()}"
+        pendingDiscoveryWaiters[uKey]?.let { list ->
+            synchronized(list) {
+                list.forEach { it.complete(card) }
+                list.clear()
+            }
+        }
+        if (card.phoneHash.isNotBlank()) {
+            val pKey = "p:${card.phoneHash}"
+            pendingDiscoveryWaiters[pKey]?.let { list ->
+                synchronized(list) {
+                    list.forEach { it.complete(card) }
+                    list.clear()
+                }
+            }
+        }
+    }
+
     suspend fun queryRemotePeerByUsername(
         requesterCard: PeerIdentityCard,
         targetUsernameLower: String
     ): PeerIdentityCard? {
         val topic = KeystoreCryptoManager.deriveDiscoveryBucketTopic("u:$targetUsernameLower")
         val key = CryptoManager.deriveDirectTopicKey("dir_u_$targetUsernameLower")
-        // Send live DISCOVERY_QUERY so an online phone with that username immediately responds
-        val queryEnv = P2pEnvelope(
-            packetId = "q_${requesterCard.uid}_${System.currentTimeMillis()}",
-            type = P2pPacketTypes.DISCOVERY_QUERY,
-            senderUid = requesterCard.uid,
-            senderName = requesterCard.displayName,
-            senderUsername = requesterCard.username,
-            senderPublicKey = requesterCard.ecdhPublicKey,
-            targetUid = targetUsernameLower,
-            payloadJson = JSONObject().put("query", targetUsernameLower).put("replyTopic", requesterCard.uid).toString()
-        )
-        postToTopic(topic, CryptoManager.encryptWithKey(queryEnv.toJsonString(), key))
-        return fetchLatestBeaconFromTopic(topic, key, expectedUsername = targetUsernameLower, expectedPhoneHash = null)
+        val waiterKey = "u:$targetUsernameLower"
+        val waiter = registerWaiter(waiterKey)
+        try {
+            val queryEnv = P2pEnvelope(
+                packetId = "q_${requesterCard.uid}_${System.currentTimeMillis()}",
+                type = P2pPacketTypes.DISCOVERY_QUERY,
+                senderUid = requesterCard.uid,
+                senderName = requesterCard.displayName,
+                senderUsername = requesterCard.username,
+                senderPublicKey = requesterCard.ecdhPublicKey,
+                senderLanIp = requesterCard.lanIp,
+                senderLanPort = requesterCard.lanPort,
+                targetUid = targetUsernameLower,
+                payloadJson = JSONObject().put("query", targetUsernameLower).put("replyTopic", requesterCard.uid).toString()
+            )
+            postToTopic(topic, CryptoManager.encryptWithKey(queryEnv.toJsonString(), key))
+
+            // 1. Check historical beacon on the bucket topic right away
+            val fromBucket = fetchLatestBeaconFromTopic(topic, key, expectedUsername = targetUsernameLower, expectedPhoneHash = null)
+            if (fromBucket != null) return fromBucket
+
+            // 2. Wait briefly for live DISCOVERY_BEACON reply on our personal relayTopic
+            return withTimeoutOrNull(2_500L) { waiter.await() }
+        } finally {
+            removeWaiter(waiterKey, waiter)
+        }
     }
 
     suspend fun queryRemotePeerByPhoneHash(
@@ -162,18 +239,30 @@ class P2pSignalingService(
     ): PeerIdentityCard? {
         val topic = KeystoreCryptoManager.deriveDiscoveryBucketTopic("p:$phoneHash")
         val key = CryptoManager.deriveDirectTopicKey("dir_p_$phoneHash")
-        val queryEnv = P2pEnvelope(
-            packetId = "qp_${requesterCard.uid}_${System.currentTimeMillis()}",
-            type = P2pPacketTypes.DISCOVERY_QUERY,
-            senderUid = requesterCard.uid,
-            senderName = requesterCard.displayName,
-            senderUsername = requesterCard.username,
-            senderPublicKey = requesterCard.ecdhPublicKey,
-            targetUid = phoneHash,
-            payloadJson = JSONObject().put("phoneHash", phoneHash).put("replyTopic", requesterCard.uid).toString()
-        )
-        postToTopic(topic, CryptoManager.encryptWithKey(queryEnv.toJsonString(), key))
-        return fetchLatestBeaconFromTopic(topic, key, expectedUsername = null, expectedPhoneHash = phoneHash)
+        val waiterKey = "p:$phoneHash"
+        val waiter = registerWaiter(waiterKey)
+        try {
+            val queryEnv = P2pEnvelope(
+                packetId = "qp_${requesterCard.uid}_${System.currentTimeMillis()}",
+                type = P2pPacketTypes.DISCOVERY_QUERY,
+                senderUid = requesterCard.uid,
+                senderName = requesterCard.displayName,
+                senderUsername = requesterCard.username,
+                senderPublicKey = requesterCard.ecdhPublicKey,
+                senderLanIp = requesterCard.lanIp,
+                senderLanPort = requesterCard.lanPort,
+                targetUid = phoneHash,
+                payloadJson = JSONObject().put("phoneHash", phoneHash).put("replyTopic", requesterCard.uid).toString()
+            )
+            postToTopic(topic, CryptoManager.encryptWithKey(queryEnv.toJsonString(), key))
+
+            val fromBucket = fetchLatestBeaconFromTopic(topic, key, expectedUsername = null, expectedPhoneHash = phoneHash)
+            if (fromBucket != null) return fromBucket
+
+            return withTimeoutOrNull(2_500L) { waiter.await() }
+        } finally {
+            removeWaiter(waiterKey, waiter)
+        }
     }
 
     suspend fun sendEnvelopeToPeer(
@@ -203,8 +292,11 @@ class P2pSignalingService(
                 .get()
                 .build()
             networkMonitor.recordRelayRequest(128L)
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    _lastRelayError.value = "Relay poll HTTP ${resp.code}"
+                    return@withContext
+                }
                 resp.body?.string().orEmpty().lineSequence().forEach { line ->
                     if (line.isNotBlank()) {
                         processEncryptedRelayFrame(line, card)
@@ -228,7 +320,7 @@ class P2pSignalingService(
                 .get()
                 .build()
             networkMonitor.recordRelayRequest(256L)
-            client.newCall(req).execute().use { resp ->
+            httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext null
                 val body = resp.body?.string().orEmpty()
                 var matched: PeerIdentityCard? = null
@@ -259,24 +351,48 @@ class P2pSignalingService(
     }
 
     private suspend fun postToTopic(topic: String, encryptedBody: String): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val bodyBytes = encryptedBody.toByteArray(Charsets.UTF_8)
-            val request = Request.Builder()
-                .url("$signalingBaseUrl/$topic")
-                .post(bodyBytes.toRequestBody("text/plain; charset=utf-8".toMediaType()))
-                .header("Title", "tg")
-                .build()
-            networkMonitor.recordRelayRequest(bodyBytes.size.toLong())
-            client.newCall(request).execute().use { response ->
-                response.isSuccessful
+        val bodyBytes = encryptedBody.toByteArray(Charsets.UTF_8)
+        for (attempt in 0..1) {
+            try {
+                val request = Request.Builder()
+                    .url("$signalingBaseUrl/$topic")
+                    .post(bodyBytes.toRequestBody("text/plain; charset=utf-8".toMediaType()))
+                    .header("Title", "tg")
+                    .build()
+                networkMonitor.recordRelayRequest(bodyBytes.size.toLong())
+                var retryNeeded = false
+                httpClient.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) {
+                        _lastRelayError.value = null
+                        return@withContext true
+                    }
+                    val code = response.code
+                    val errMsg = "Relay returned HTTP $code"
+                    _lastRelayError.value = errMsg
+                    Log.w(TAG, "$errMsg on topic $topic (attempt=${attempt + 1})")
+                    if ((code == 429 || code >= 500) && attempt == 0) {
+                        retryNeeded = true
+                    } else {
+                        return@withContext false
+                    }
+                }
+                if (retryNeeded) {
+                    delay(800L)
+                }
+            } catch (e: Exception) {
+                _lastRelayError.value = e.message ?: "Relay network error"
+                Log.w(TAG, "Relay publish failed (attempt=${attempt + 1}): ${e.message}")
+                if (attempt == 0) {
+                    delay(500L)
+                } else {
+                    return@withContext false
+                }
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Relay publish failed: ${e.message}")
-            false
         }
+        false
     }
 
-    private fun subscribeTopic(topic: String, since: String) {
+    private fun subscribeTopic(topic: String, since: String, isPrimary: Boolean, generation: Long) {
         val wsBase = if (customWsUrl.startsWith("ws")) {
             customWsUrl.trimEnd('/')
         } else {
@@ -284,25 +400,43 @@ class P2pSignalingService(
         }
         val url = "$wsBase/$topic/ws?since=$since"
         val request = Request.Builder().url(url).build()
-        val socket = client.newWebSocket(request, object : WebSocketListener() {
+        val socket = wsClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                _relayConnected.value = true
-                Log.d(TAG, "Subscribed to E2EE relay topic $topic")
+                if (generation != sessionGeneration.get()) return
+                if (isPrimary) {
+                    _relayConnected.value = true
+                    _lastRelayError.value = null
+                    currentCard?.let { card ->
+                        scope.launch { pollRelayInboxOnce(topic, card) }
+                    }
+                }
+                Log.d(TAG, "Subscribed to E2EE relay topic $topic (primary=$isPrimary)")
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (generation != sessionGeneration.get()) return
                 scope.launch {
-                    handleRawWsFrame(topic, text)
+                    handleRawWsFrame(text)
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                _relayConnected.value = false
-                scheduleReconnect()
+                if (generation != sessionGeneration.get()) return
+                if (isPrimary) {
+                    _relayConnected.value = false
+                    _lastRelayError.value = t.message ?: "Relay socket disconnected"
+                    scheduleReconnect()
+                }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                _relayConnected.value = false
+                if (generation != sessionGeneration.get()) return
+                if (isPrimary) {
+                    _relayConnected.value = false
+                    if (code != 1000) {
+                        scheduleReconnect()
+                    }
+                }
             }
         })
         activeSockets.add(socket)
@@ -316,15 +450,15 @@ class P2pSignalingService(
             if (currentUid == card.uid) {
                 start(
                     myCard = card,
-                    usernameLookupKey = card.username.lowercase(),
-                    phoneHashLookupKey = card.phoneHash.takeIf { it.isNotBlank() },
+                    usernameLookupKey = currentUsernameLookupKey.ifBlank { card.username.lowercase() },
+                    phoneHashLookupKey = currentPhoneHashLookupKey ?: card.phoneHash.takeIf { it.isNotBlank() },
                     customSignalingUrl = customWsUrl
                 )
             }
         }
     }
 
-    private suspend fun handleRawWsFrame(topic: String, frame: String) {
+    private suspend fun handleRawWsFrame(frame: String) {
         val card = currentCard ?: return
         processEncryptedRelayFrame(frame, card)
     }
@@ -373,6 +507,12 @@ class P2pSignalingService(
                 return
             }
 
+            if (envelope.type == P2pPacketTypes.DISCOVERY_BEACON) {
+                PeerIdentityCard.fromJson(envelope.payloadJson)?.let { beaconCard ->
+                    notifyDiscoveryWaiters(beaconCard)
+                }
+            }
+
             networkMonitor.recordMessageReceived(viaP2pDirect = false, bytes = frame.length.toLong())
             onEnvelopeReceived(envelope)
         } catch (_: Exception) {
@@ -393,16 +533,19 @@ class P2pSignalingService(
     }
 
     fun stop() {
+        sessionGeneration.incrementAndGet()
         reconnectJob?.cancel()
         reconnectJob = null
         stopSockets()
     }
 
     private fun stopSockets() {
-        activeSockets.forEach { ws ->
-            try { ws.close(1000, "Stopped") } catch (_: Exception) {}
+        synchronized(activeSockets) {
+            activeSockets.forEach { ws ->
+                try { ws.close(1000, "Stopped") } catch (_: Exception) {}
+            }
+            activeSockets.clear()
         }
-        activeSockets.clear()
         _relayConnected.value = false
     }
 }

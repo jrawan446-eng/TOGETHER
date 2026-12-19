@@ -2,8 +2,10 @@
     <string name="app_name">TOGETHER</string>
     <string name="app_tagline">Don\'t Just Connect. Experience Together.</string>
     <string name="nav_chat">Chat</string>
-    <string name="nav_calls">Call</string>
+    <string name="nav_calls">Calls</string>
     <string name="nav_together">TOGETHER</string>
+    <string name="nav_work">Work</string>
+    <string name="nav_stream">Stream</string>
     <string name="nav_status">Status</string>
     <string name="nav_contacts">Contacts</string>
     <string name="sign_out">Log Out</string>

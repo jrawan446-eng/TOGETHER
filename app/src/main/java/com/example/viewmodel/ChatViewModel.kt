@@ -75,9 +75,10 @@ class ChatViewModel(
                     .map<List<MessageEntity>, UiState<List<DecryptedChatMessage>>> { entities ->
                         val threadEntity = engine.chatDao.getChat(currentUserId, chat.id)
                         val sharedHex = threadEntity?.sharedKeyHex.orEmpty()
+                        val fingerprint = threadEntity?.e2eeFingerprint?.ifBlank { chat.e2eeFingerprint } ?: chat.e2eeFingerprint
                         val decrypted = entities.map { m ->
                             val plain = if (m.encrypted && !m.deleted) {
-                                CryptoManager.decryptMessage(m.body, chat.id, chat.e2eeFingerprint, sharedHex)
+                                CryptoManager.decryptMessage(m.body, chat.id, fingerprint, sharedHex)
                             } else {
                                 m.body
                             }
@@ -163,7 +164,7 @@ class ChatViewModel(
                 }
                 else -> null
             }
-            engine.sendChatMessage(
+            val sentEntity = engine.sendChatMessage(
                 chat = thread,
                 messageType = messageType,
                 plainBody = plainBody,
@@ -173,6 +174,12 @@ class ChatViewModel(
                 replyToId = reply?.raw?.id.orEmpty(),
                 replyPreview = reply?.displayBody?.take(90).orEmpty()
             )
+            if (sentEntity.deliveryStatus == "FAILED" || sentEntity.deliveryStatus == "PENDING") {
+                val err = engine.lastDeliveryError.value
+                if (!err.isNullOrBlank()) {
+                    _chatError.value = err
+                }
+            }
             _replyTarget.value = null
         }
     }
@@ -236,6 +243,10 @@ class ChatViewModel(
         viewModelScope.launch {
             val msg = engine.chatDao.getMessage(currentUserId, messageId) ?: return@launch
             engine.retryFailedOrPendingMessage(msg, resetRetries = true)
+            val updated = engine.chatDao.getMessage(currentUserId, messageId)
+            if (updated?.deliveryStatus == "FAILED" || updated?.deliveryStatus == "PENDING") {
+                engine.lastDeliveryError.value?.let { err -> _chatError.value = err }
+            }
         }
     }
 

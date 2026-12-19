@@ -8,7 +8,8 @@ import androidx.room.PrimaryKey
     tableName = "local_accounts",
     indices = [
         Index(value = ["usernameLower"], unique = true),
-        Index(value = ["e164Phone"], unique = true)
+        Index(value = ["emailLower"], unique = true),
+        Index(value = ["togetherNumber"], unique = true)
     ]
 )
 data class LocalAccountEntity(
@@ -16,10 +17,13 @@ data class LocalAccountEntity(
     val username: String,
     val usernameLower: String,
     val displayName: String,
-    val countryCode: String,
-    val phoneNumber: String,
-    val e164Phone: String,
-    val phoneHash: String,
+    val email: String = "",
+    val emailLower: String = "",
+    val googleSub: String = "",
+    val countryCode: String = "",
+    val phoneNumber: String = "",
+    val e164Phone: String = "",
+    val phoneHash: String = "",
     val bio: String = "Experiencing Together",
     val avatarColorHex: String = "#6366F1",
     val photoUri: String? = null,
@@ -28,7 +32,7 @@ data class LocalAccountEntity(
     val ecdhPublicKey: String,
     val ecdhPrivateKeyEnc: String,
     val onlineStatus: Boolean = true,
-    val discoverableByPhone: Boolean = true,
+    val discoverableByPhone: Boolean = false,
     val lastSeenVisibility: String = "EVERYONE",
     val whoCanMessage: String = "EVERYONE",
     val readReceiptsEnabled: Boolean = true,
@@ -37,8 +41,19 @@ data class LocalAccountEntity(
     val statusExcludedUidsCsv: String = "",
     val statusAllowedUidsCsv: String = "",
     val blockedUidsCsv: String = "",
-    val authMode: String = "TESTING", // TESTING or PRODUCTION
+    val authMode: String = "GOOGLE_AUTH",
     val activeSession: Boolean = true,
+    val togetherNumber: String = "",
+    val togetherNumberCategory: String = "NORMAL", // NORMAL, SILVER, GOLD, PLATINUM, DIAMOND
+    val isAdmin: Boolean = false, // Mirror of server-side admin claim only
+    val totpEnabled: Boolean = false,
+    val totpSecretEnc: String = "", // Sealed with Android Keystore AES-256-GCM
+    val lastUsedTotpCounter: Long = -1L, // Replay prevention
+    val twoFactorEnabledAtMs: Long = 0L,
+    val failedLoginAttempts: Int = 0,
+    val lockedUntilMs: Long = 0L,
+    val failedTwoFactorAttempts: Int = 0,
+    val twoFactorLockedUntilMs: Long = 0L,
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis()
 )
@@ -62,7 +77,9 @@ data class AppSettingsEntity(
     val fontScaleMode: String = "STANDARD", // COMPACT, STANDARD, LARGE
     val accentColorHex: String = "#6366F1",
     val wallpaperPreset: String = "OBSIDIAN",
-    val fcmToken: String = ""
+    val fcmToken: String = "",
+    val adsEnabledByAdmin: Boolean = false,
+    val marketplaceEnabled: Boolean = true
 )
 
 @Entity(
@@ -237,3 +254,207 @@ data class UsageMetricEntity(
     val aiRequestsCount: Long = 0L,
     val callsCount: Long = 0L
 )
+
+@Entity(
+    tableName = "number_marketplace",
+    indices = [
+        Index(value = ["category", "status"]),
+        Index(value = ["status", "priceUsd"]),
+        Index(value = ["category", "status", "priceUsd"]),
+        Index(value = ["differenceCount", "number"])
+    ]
+)
+data class NumberMarketplaceEntity(
+    @PrimaryKey val number: String,
+    val category: String, // NORMAL, SILVER, GOLD, PLATINUM, DIAMOND
+    val differenceCount: Int,
+    val patternLabel: String,
+    val priceUsd: Double,
+    val status: String = "AVAILABLE", // AVAILABLE, RESERVED, SOLD
+    val ownerUid: String = "",
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "number_orders",
+    indices = [Index(value = ["buyerUid", "createdAtMs"])]
+)
+data class NumberOrderEntity(
+    @PrimaryKey val orderId: String,
+    val number: String,
+    val category: String,
+    val priceUsd: Double,
+    val buyerUid: String,
+    val buyerUsername: String,
+    val status: String = "PENDING_VERIFICATION", // PENDING_VERIFICATION, VERIFIED_PAID, REJECTED, CANCELLED
+    val paymentMethod: String = "GOOGLE_PLAY_BILLING",
+    val verificationNote: String = "Awaiting backend Play Billing verification",
+    val playPurchaseToken: String = "",
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "pricing_config")
+data class PricingConfigEntity(
+    @PrimaryKey val category: String, // SILVER, GOLD, PLATINUM, DIAMOND
+    val priceUsd: Double,
+    val updatedBy: String = "system",
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "business_profiles")
+data class BusinessProfileEntity(
+    @PrimaryKey val ownerUid: String,
+    val companyName: String = "",
+    val industry: String = "",
+    val website: String = "",
+    val contactEmail: String = "",
+    val description: String = "",
+    val verifiedBadge: Boolean = false,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "work_documents",
+    indices = [Index(value = ["ownerUid", "updatedAtMs"])]
+)
+data class WorkDocumentEntity(
+    @PrimaryKey val id: String,
+    val ownerUid: String,
+    val workspaceId: String = "",
+    val title: String,
+    val contentJson: String, // Encoded List<DocBlock>
+    val memberUidsCsv: String = "",
+    val roleMapJson: String = "{}", // {"uid":"OWNER|ADMIN|EDITOR|VIEWER"}
+    val syncStatus: String = "SAVED_LOCAL", // SAVED_LOCAL, SYNCED_P2P, SYNCING
+    val versionNumber: Int = 1,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "work_spreadsheets",
+    indices = [Index(value = ["ownerUid", "updatedAtMs"])]
+)
+data class WorkSpreadsheetEntity(
+    @PrimaryKey val id: String,
+    val ownerUid: String,
+    val workspaceId: String = "",
+    val title: String,
+    val sheetJson: String, // Encoded SpreadsheetData
+    val memberUidsCsv: String = "",
+    val roleMapJson: String = "{}",
+    val syncStatus: String = "SAVED_LOCAL",
+    val versionNumber: Int = 1,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "workspace_files",
+    indices = [Index(value = ["ownerUid", "updatedAtMs"])]
+)
+data class WorkspaceFileEntity(
+    @PrimaryKey val id: String,
+    val ownerUid: String,
+    val workspaceId: String = "",
+    val fileName: String,
+    val mimeType: String = "application/octet-stream",
+    val sizeBytes: Long = 0L,
+    val localPath: String = "",
+    val folderName: String = "General",
+    val uploaderUid: String = "",
+    val memberUidsCsv: String = "",
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "doc_versions",
+    indices = [Index(value = ["targetId", "createdAtMs"])]
+)
+data class DocVersionEntity(
+    @PrimaryKey val id: String,
+    val targetId: String,
+    val targetType: String, // DOC or SHEET
+    val versionNumber: Int,
+    val authorUid: String,
+    val authorName: String,
+    val snapshotJson: String,
+    val summary: String = "",
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "abuse_reports",
+    indices = [Index(value = ["createdAtMs"])]
+)
+data class AbuseReportEntity(
+    @PrimaryKey val id: String,
+    val reporterUid: String,
+    val reportedUid: String,
+    val reason: String,
+    val details: String,
+    val status: String = "OPEN", // OPEN, REVIEWED, RESOLVED
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "watch_chat_messages",
+    indices = [Index(value = ["roomId", "createdAtMs"])]
+)
+data class WatchChatMessageEntity(
+    @PrimaryKey val id: String,
+    val roomId: String,
+    val senderUid: String,
+    val senderName: String,
+    val text: String,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "recovery_codes",
+    indices = [Index(value = ["accountUid", "used"])]
+)
+data class RecoveryCodeEntity(
+    @PrimaryKey val id: String,
+    val accountUid: String,
+    val codeHash: String, // Salted SHA-256 hex (never plaintext)
+    val salt: String,
+    val used: Boolean = false,
+    val usedAtMs: Long = 0L,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "user_sessions",
+    indices = [Index(value = ["accountUid", "revoked", "lastActiveMs"])]
+)
+data class UserSessionEntity(
+    @PrimaryKey val sessionId: String,
+    val accountUid: String,
+    val deviceName: String,
+    val platformLabel: String = "Android",
+    val loginMethod: String = "GMAIL", // GMAIL, USERNAME, TOGETHER_NUMBER
+    val tokenHash: String,
+    val trusted: Boolean = false,
+    val isCurrentDevice: Boolean = true,
+    val revoked: Boolean = false,
+    val lastActiveMs: Long = System.currentTimeMillis(),
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "login_activity",
+    indices = [Index(value = ["accountUid", "createdAtMs"])]
+)
+data class LoginActivityEntity(
+    @PrimaryKey val id: String,
+    val accountUid: String,
+    val method: String, // GMAIL, USERNAME, TOGETHER_NUMBER, 2FA_TOTP, 2FA_RECOVERY, SECURITY_CHANGE
+    val deviceName: String,
+    val success: Boolean,
+    val detail: String = "",
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+

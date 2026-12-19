@@ -16,6 +16,8 @@ data class PeerIdentityCard(
     val lanIp: String = "",
     val lanPort: Int = 0,
     val online: Boolean = true,
+    val togetherNumber: String = "",
+    val togetherNumberCategory: String = "NORMAL",
     val timestampMs: Long = System.currentTimeMillis()
 ) {
     fun toJsonString(): String = JSONObject().apply {
@@ -30,6 +32,8 @@ data class PeerIdentityCard(
         put("lanIp", lanIp)
         put("lanPort", lanPort)
         put("online", online)
+        put("togetherNumber", togetherNumber)
+        put("togetherNumberCategory", togetherNumberCategory)
         put("timestampMs", timestampMs)
     }.toString()
 
@@ -45,6 +49,8 @@ data class PeerIdentityCard(
         .appendQueryParameter("c", avatarColorHex)
         .appendQueryParameter("ip", lanIp)
         .appendQueryParameter("port", lanPort.toString())
+        .appendQueryParameter("tn", togetherNumber)
+        .appendQueryParameter("tnc", togetherNumberCategory)
         .build()
         .toString()
 
@@ -66,6 +72,8 @@ data class PeerIdentityCard(
                 lanIp = obj.optString("lanIp", ""),
                 lanPort = obj.optInt("lanPort", 0),
                 online = obj.optBoolean("online", true),
+                togetherNumber = obj.optString("togetherNumber", ""),
+                togetherNumberCategory = obj.optString("togetherNumberCategory", "NORMAL"),
                 timestampMs = obj.optLong("timestampMs", System.currentTimeMillis())
             )
         } catch (_: Exception) {
@@ -91,7 +99,9 @@ data class PeerIdentityCard(
                     avatarColorHex = uri.getQueryParameter("c")?.ifBlank { "#6366F1" } ?: "#6366F1",
                     lanIp = uri.getQueryParameter("ip").orEmpty(),
                     lanPort = uri.getQueryParameter("port")?.toIntOrNull() ?: 0,
-                    online = true
+                    online = true,
+                    togetherNumber = uri.getQueryParameter("tn").orEmpty(),
+                    togetherNumberCategory = uri.getQueryParameter("tnc")?.ifBlank { "NORMAL" } ?: "NORMAL"
                 )
             } catch (_: Exception) {
                 null
@@ -120,8 +130,13 @@ object P2pPacketTypes {
     const val RTC_ICE = "RTC_ICE"
     const val CALL_ANNOTATION = "CALL_ANNOTATION"
     const val WATCH_SYNC = "WATCH_SYNC"
+    const val WATCH_CHAT = "WATCH_CHAT"
     const val WORKSPACE_SYNC = "WORKSPACE_SYNC"
     const val WORKSPACE_OP = "WORKSPACE_OP"
+    const val WORKSPACE_INVITE = "WORKSPACE_INVITE"
+    const val DOC_SYNC = "DOC_SYNC"
+    const val SHEET_SYNC = "SHEET_SYNC"
+    const val FILE_META = "FILE_META"
     const val CALL_STATE_SYNC = "CALL_STATE_SYNC"
     const val STATUS_POST = "STATUS_POST"
     const val STATUS_VIEW = "STATUS_VIEW"

@@ -75,7 +75,8 @@ fun ChatsTabScreen(
     onCreateGroupChat: (String, List<String>, String) -> Unit,
     onTogglePin: (ChatThread) -> Unit,
     onToggleArchive: (ChatThread) -> Unit,
-    onNavigateToContacts: () -> Unit
+    onNavigateToContacts: () -> Unit,
+    onOpenAiAssistant: () -> Unit = {}
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var filterMode by remember { mutableStateOf("ALL") } // ALL, GROUPS, ARCHIVED
@@ -168,6 +169,30 @@ fun ChatsTabScreen(
                 )
             }
 
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // In-Chat AI Assistant Entry (Req 14 — kept inside Chat, separate from private peer chats)
+            GlassCard(
+                accentBorder = ElectricIndigo.copy(alpha = 0.55f),
+                onClick = onOpenAiAssistant,
+                modifier = Modifier.testTag("chat_ai_assistant_card")
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    PresenceAvatar("AI", "#8B5CF6", true, 40.dp)
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("TOGETHER AI Assistant", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "Private AI chat inside Chat • Separate from peer conversations",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AquaTeal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text("Ask", color = ElectricIndigo, style = MaterialTheme.typography.labelLarge)
+                }
+            }
             Spacer(modifier = Modifier.height(8.dp))
 
             when (chatsState) {

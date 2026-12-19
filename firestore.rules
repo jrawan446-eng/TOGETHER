@@ -38,16 +38,19 @@ service cloud.firestore {
              data.email is string && data.email.size() <= 160 &&
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
              data.username is string && data.username.size() >= 3 && data.username.size() <= 30 &&
-             data.countryCode is string && data.countryCode.size() >= 1 && data.countryCode.size() <= 8 &&
-             data.phoneNumber is string && data.phoneNumber.size() <= 20 &&
-             data.e164Phone is string && data.e164Phone.size() <= 24 &&
-             data.phoneVerified is bool &&
+             (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 8)) &&
+             (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 20)) &&
+             (!('e164Phone' in data) || (data.e164Phone is string && data.e164Phone.size() <= 24)) &&
+             (!('phoneVerified' in data) || data.phoneVerified is bool) &&
+             (!('discoverableByPhone' in data) || data.discoverableByPhone is bool) &&
+             (!('togetherNumber' in data) || (data.togetherNumber is string && data.togetherNumber.matches('^[1-9][0-9]{9}$'))) &&
+             (!('togetherNumberCategory' in data) || data.togetherNumberCategory in ['NORMAL', 'SILVER', 'GOLD', 'PLATINUM', 'DIAMOND']) &&
+             (!('twoFactorEnabled' in data) || data.twoFactorEnabled is bool) &&
              data.statusText is string && data.statusText.size() <= 140 &&
              data.lastSeenVisibility in ['EVERYONE', 'CONTACTS', 'NOBODY'] &&
              data.whoCanMessage in ['EVERYONE', 'CONTACTS'] &&
              data.readReceiptsEnabled is bool &&
              data.darkThemeEnabled is bool &&
-             data.discoverableByPhone is bool &&
              data.avatarColorHex is string && data.avatarColorHex.size() >= 4 && data.avatarColorHex.size() <= 12 &&
              (!('photoUri' in data) || (data.photoUri is string && data.photoUri.size() <= 500)) &&
              isBoundedUidList(data.blockedUids, 100) &&
@@ -720,6 +723,102 @@ service cloud.firestore {
                          incoming().diff(existing()).affectedKeys().hasOnly(['reactionSummary', 'updatedAt'])
                        );
       allow delete: if isSignedIn() && isValidId(statusId) && existing().authorUid == request.auth.uid;
+    }
+
+    // --- Admin Role Helper (server-assigned custom claim only) ---
+    function isAdmin() {
+      return isSignedIn() && request.auth.token.admin == true;
+    }
+
+    // --- 10. Together Numbers Registry (immutable ownership transfers via backend only) ---
+    match /together_numbers/{number} {
+      allow get: if isSignedIn() && number.matches('^[1-9][0-9]{9}$');
+      allow list: if isSignedIn() && request.query.limit <= 30;
+      allow write: if false; // Assigned exclusively via Admin SDK / Cloud Functions transaction
+    }
+
+    // --- 11. Premium Number Marketplace ---
+    match /number_marketplace/{number} {
+      allow get, list: if isSignedIn() && request.query.limit <= 50;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // --- 12. Number Purchase Orders (clients can only submit PENDING_VERIFICATION) ---
+    match /number_orders/{orderId} {
+      allow get: if isSignedIn() && (existing().buyerUid == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && request.query.limit <= 30);
+      allow create: if isSignedIn() &&
+                       isValidId(orderId) &&
+                       incoming().buyerUid == request.auth.uid &&
+                       incoming().status == 'PENDING_VERIFICATION' &&
+                       incoming().number is string && incoming().number.matches('^[1-9][0-9]{9}$') &&
+                       incoming().priceUsd is number && incoming().priceUsd > 0 &&
+                       incoming().keys().hasAll(['number', 'category', 'priceUsd', 'buyerUid', 'status', 'paymentMethod', 'createdAt']);
+      allow update, delete: if false; // Payment verification & transfer happen strictly server-side
+    }
+
+    // --- 13. Dynamic USD Pricing Config ---
+    match /pricing_config/{category} {
+      allow get, list: if isSignedIn();
+      allow write: if isAdmin() &&
+                      category in ['SILVER', 'GOLD', 'PLATINUM', 'DIAMOND'] &&
+                      incoming().priceUsd is number && incoming().priceUsd > 0 && incoming().priceUsd <= 100000;
+    }
+
+    // --- 14. Business Profiles ---
+    match /business_profiles/{ownerUid} {
+      allow get: if isSignedIn() && isValidId(ownerUid);
+      allow create, update: if isOwner(ownerUid) &&
+                               incoming().companyName is string && incoming().companyName.size() <= 80;
+      allow delete: if isOwner(ownerUid);
+    }
+
+    // --- 15. Together Work Documents & Spreadsheets (RBAC collaborators) ---
+    match /work_documents/{docId} {
+      allow get, list: if isSignedIn() && (request.auth.uid == existing().ownerUid || request.auth.uid in existing().memberUids);
+      allow create: if isSignedIn() && isValidId(docId) && incoming().ownerUid == request.auth.uid;
+      allow update: if isSignedIn() && (request.auth.uid == existing().ownerUid || request.auth.uid in existing().memberUids);
+      allow delete: if isSignedIn() && existing().ownerUid == request.auth.uid;
+    }
+
+    match /work_spreadsheets/{sheetId} {
+      allow get, list: if isSignedIn() && (request.auth.uid == existing().ownerUid || request.auth.uid in existing().memberUids);
+      allow create: if isSignedIn() && isValidId(sheetId) && incoming().ownerUid == request.auth.uid;
+      allow update: if isSignedIn() && (request.auth.uid == existing().ownerUid || request.auth.uid in existing().memberUids);
+      allow delete: if isSignedIn() && existing().ownerUid == request.auth.uid;
+    }
+
+    match /workspace_files/{fileId} {
+      allow get, list: if isSignedIn() && (request.auth.uid == existing().ownerUid || request.auth.uid in existing().memberUids);
+      allow create: if isSignedIn() && isValidId(fileId) && incoming().ownerUid == request.auth.uid;
+      allow update, delete: if isSignedIn() && existing().ownerUid == request.auth.uid;
+    }
+
+    // --- 16. Platform App Config (Admin-only writes) ---
+    match /app_config/{configId} {
+      allow get: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
+    // --- 17. Two-Factor Auth Secrets, Active Sessions & Login Activity ---
+    // TOTP secrets and recovery code hashes are NEVER readable or writable directly by clients.
+    match /users/{userId}/security_meta/{docId} {
+      allow read, write: if false; // Accessed exclusively by server-side Cloud Functions
+    }
+
+    match /users/{userId}/sessions/{sessionId} {
+      allow get, list: if isOwner(userId);
+      allow create, update: if isOwner(userId) &&
+                               isValidId(sessionId) &&
+                               incoming().deviceName is string && incoming().deviceName.size() <= 100 &&
+                               incoming().trusted is bool &&
+                               incoming().revoked is bool;
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/login_activity/{eventId} {
+      allow get, list: if isOwner(userId);
+      allow create, update, delete: if false; // Immutable audit entries written server-side
     }
   }
 }

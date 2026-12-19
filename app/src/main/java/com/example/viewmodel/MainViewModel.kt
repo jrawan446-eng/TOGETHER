@@ -320,17 +320,7 @@ class MainViewModel(
 
     fun addContactOnly(profile: PublicProfile) {
         viewModelScope.launch {
-            val card = PeerIdentityCard(
-                uid = profile.userId,
-                username = profile.username,
-                displayName = profile.displayName,
-                phoneHash = profile.phoneHash,
-                phoneMasked = profile.phoneMasked,
-                bio = profile.statusText,
-                avatarColorHex = profile.avatarColorHex,
-                online = profile.online
-            )
-            engine.importPeerCard(card)
+            engine.addContactFromProfile(profile)
             _bannerMessage.value = "Added ${profile.displayName} to local contacts"
         }
     }
@@ -377,7 +367,17 @@ class MainViewModel(
             engine.contactDao.getContact(currentUserId, reportedUid)?.let { c ->
                 engine.contactDao.upsert(c.copy(blocked = true))
             }
-            _bannerMessage.value = "User blocked and safety report recorded locally ($reason)"
+            engine.adminAndStreamDao.upsertReport(
+                com.example.data.local.AbuseReportEntity(
+                    id = "rpt_${UUID.randomUUID().toString().take(10)}",
+                    reporterUid = currentUserId,
+                    reportedUid = reportedUid,
+                    reason = reason.take(80),
+                    details = details.take(400),
+                    status = "OPEN"
+                )
+            )
+            _bannerMessage.value = "User blocked and safety report recorded ($reason)"
         }
     }
 
@@ -871,25 +871,29 @@ class MainViewModel(
 fun LocalAccountEntity.toUserPrivate(): UserPrivate = UserPrivate(
     id = uid,
     userId = uid,
-    email = "",
+    email = email,
     displayName = displayName,
     username = username,
     countryCode = countryCode,
     phoneNumber = phoneNumber,
     e164Phone = e164Phone,
-    phoneVerified = true,
+    phoneVerified = false,
     statusText = bio,
     lastSeenVisibility = lastSeenVisibility,
     whoCanMessage = whoCanMessage,
     readReceiptsEnabled = readReceiptsEnabled,
     darkThemeEnabled = darkThemeEnabled,
-    discoverableByPhone = discoverableByPhone,
+    discoverableByPhone = false,
     avatarColorHex = avatarColorHex,
     photoUri = photoUri,
     blockedUids = blockedUidsCsv.fromCsv(),
     statusPrivacyMode = statusPrivacyMode,
     statusExcludedUids = statusExcludedUidsCsv.fromCsv(),
     statusAllowedUids = statusAllowedUidsCsv.fromCsv(),
+    togetherNumber = togetherNumber,
+    togetherNumberCategory = togetherNumberCategory,
+    isAdmin = isAdmin,
+    twoFactorEnabled = totpEnabled,
     createdAt = Timestamp(Date(createdAtMs)),
     updatedAt = Timestamp(Date(updatedAtMs))
 )
@@ -900,7 +904,7 @@ fun ContactEntity.toContactEntry(): ContactEntry = ContactEntry(
     contactUid = contactUid,
     displayName = displayName,
     username = username,
-    phoneLabel = phoneMasked.ifBlank { e164Phone },
+    phoneLabel = phoneMasked,
     avatarColorHex = avatarColorHex,
     favorite = favorite,
     updatedAt = Timestamp(Date(updatedAtMs))

@@ -184,8 +184,24 @@ fun ChatDetailScreen(
         }
     }
 
+    var wasTyping by remember(chat.id) { mutableStateOf(false) }
+
     LaunchedEffect(draftText) {
-        onTypingChange(draftText.isNotBlank())
+        val isTypingNow = draftText.isNotBlank()
+        if (isTypingNow) {
+            if (!wasTyping) {
+                wasTyping = true
+                onTypingChange(true)
+            }
+            kotlinx.coroutines.delay(2_500L)
+            if (wasTyping) {
+                wasTyping = false
+                onTypingChange(false)
+            }
+        } else if (wasTyping) {
+            wasTyping = false
+            onTypingChange(false)
+        }
     }
 
     val photoPicker = rememberLauncherForActivityResult(

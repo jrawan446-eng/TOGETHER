@@ -102,7 +102,9 @@ fun WatchRoomScreen(
     onSyncPlayback: (playbackState: String, positionMs: Long, youtubeVideoId: String, videoTitle: String, watchMode: String) -> Unit,
     onToggleHostLock: () -> Unit,
     onSendReaction: (String) -> Unit,
-    onStartVoiceCall: () -> Unit
+    onStartVoiceCall: () -> Unit,
+    chatMessages: List<com.example.data.local.WatchChatMessageEntity> = emptyList(),
+    onSendChatMessage: (String) -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
 
@@ -457,6 +459,49 @@ fun WatchRoomScreen(
                             }
                         }
                     }
+                }
+            }
+
+            // Live In-Room Text Chat (Req 24)
+            var chatDraft by remember { mutableStateOf("") }
+            GlassCard {
+                Text("Room Chat (${chatMessages.size})", style = MaterialTheme.typography.titleSmall)
+                Spacer(modifier = Modifier.height(6.dp))
+                if (chatMessages.isEmpty()) {
+                    Text(
+                        text = "Chat live with everyone watching this stream.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        chatMessages.takeLast(12).forEach { msg ->
+                            Text(
+                                text = "${msg.senderName}: ${msg.text}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (msg.senderUid == currentUserId) AquaTeal else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = chatDraft,
+                        onValueChange = { chatDraft = it.take(300) },
+                        placeholder = { Text("Say something to the room...") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f).testTag("watch_chat_input")
+                    )
+                    Button(
+                        onClick = {
+                            if (chatDraft.isNotBlank()) {
+                                onSendChatMessage(chatDraft)
+                                chatDraft = ""
+                            }
+                        },
+                        modifier = Modifier.height(52.dp).testTag("watch_chat_send_button")
+                    ) { Text("Send") }
                 }
             }
         }

@@ -319,13 +319,18 @@ class TogetherCoreFeaturesTest {
     }
 
     @Test
-    fun `AuthScreen hides broken Firebase mode and creates P2P account cleanly`() {
+    fun `AuthScreen displays three unified login options without mobile phone inputs`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val db = androidx.room.Room.inMemoryDatabaseBuilder(context, TogetherDatabase::class.java)
             .allowMainThreadQueries()
             .build()
-        val authRepo = AuthRepository(context, db.accountDao(), db.settingsDao())
-        var createdUid: String? = null
+        val authRepo = AuthRepository(
+            context = context,
+            accountDao = db.accountDao(),
+            settingsDao = db.settingsDao(),
+            securityDao = db.securityDao(),
+            marketplaceDao = db.numberMarketplaceDao()
+        )
 
         try {
             composeRule.setContent {
@@ -333,22 +338,288 @@ class TogetherCoreFeaturesTest {
                     AuthScreen(
                         authRepository = authRepo,
                         savedAccounts = emptyList(),
-                        onAuthSuccess = { createdUid = it }
+                        marketplaceListings = emptyList(),
+                        pricingConfigs = emptyList(),
+                        onAuthSuccess = {}
                     )
                 }
             }
 
-            composeRule.onNodeWithTag("auth_mode_production_chip").assertDoesNotExist()
-            composeRule.onNodeWithTag("auth_display_name_input").performScrollTo().performTextInput("Jahangir Ahmed")
-            composeRule.onNodeWithTag("auth_username_input").performScrollTo().performTextInput("@jangi")
-            composeRule.onNodeWithTag("auth_phone_input").performScrollTo().performTextInput("3404141454")
-            composeRule.onNodeWithTag("auth_password_input").performScrollTo().performTextInput("secret123")
-            composeRule.onNodeWithTag("auth_submit_button").performScrollTo().performClick()
-
-            composeRule.waitUntil(timeoutMillis = 5_000L) { createdUid != null }
-            assertNotNull(createdUid)
+            composeRule.onNodeWithTag("login_option_gmail").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("login_option_username").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("login_option_together_number").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("auth_phone_input").assertDoesNotExist()
+            composeRule.onNodeWithTag("auth_country_code_button").assertDoesNotExist()
         } finally {
             db.close()
         }
+    }
+
+    @Test
+    fun `DISCOVERY_BEACON preserves ECDH public key and LAN endpoint in addContactFromProfile and createOrOpenDirectChat`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = TogetherDatabase.getInstance(context)
+        val ts = System.currentTimeMillis()
+        val aliceUid = "tg_alice_disc_$ts"
+        val bobUid = "tg_bob_disc_$ts"
+        val aliceKeys = KeystoreCryptoManager.generateEcdhKeyPair()
+        val bobKeys = KeystoreCryptoManager.generateEcdhKeyPair()
+
+        db.accountDao().upsert(
+            LocalAccountEntity(
+                uid = aliceUid,
+                username = "alice_$ts",
+                usernameLower = "alice_$ts",
+                displayName = "Alice",
+                countryCode = "+1",
+                phoneNumber = "555${ts % 10000000}",
+                e164Phone = "+1555${ts % 10000000}",
+                phoneHash = "ha_$ts",
+                passwordSalt = "salt",
+                passwordHash = "hash",
+                ecdhPublicKey = aliceKeys.publicKeyBase64,
+                ecdhPrivateKeyEnc = KeystoreCryptoManager.sealWithKeystore(aliceKeys.privateKeyBase64),
+                authMode = "TESTING"
+            )
+        )
+
+        val engine = TogetherP2pEngine(context)
+        engine.setActiveUidForTest(aliceUid)
+
+        val bobCard = PeerIdentityCard(
+            uid = bobUid,
+            username = "bob_$ts",
+            displayName = "Bob Phone B",
+            phoneHash = "hb_$ts",
+            phoneMasked = "+1***4567",
+            bio = "On LAN",
+            avatarColorHex = "#6366F1",
+            ecdhPublicKey = bobKeys.publicKeyBase64,
+            lanIp = "192.168.1.42",
+            lanPort = 45678,
+            online = true
+        )
+
+        engine.handleIncomingEnvelope(
+            P2pEnvelope(
+                packetId = "beacon_bob_$ts",
+                type = P2pPacketTypes.DISCOVERY_BEACON,
+                senderUid = bobUid,
+                senderName = bobCard.displayName,
+                senderUsername = bobCard.username,
+                senderPublicKey = bobCard.ecdhPublicKey,
+                senderLanIp = bobCard.lanIp,
+                senderLanPort = bobCard.lanPort,
+                targetUid = aliceUid,
+                payloadJson = bobCard.toJsonString()
+            ),
+            viaDirectLan = false
+        )
+
+        val publicProfile = com.example.model.PublicProfile(
+            id = bobUid,
+            userId = bobUid,
+            username = bobCard.username,
+            usernameLower = bobCard.username.lowercase(),
+            displayName = bobCard.displayName,
+            online = true
+        )
+
+        val savedContact = engine.addContactFromProfile(publicProfile)
+        assertEquals(bobKeys.publicKeyBase64, savedContact.ecdhPublicKey)
+        assertEquals("192.168.1.42", savedContact.peerIp)
+        assertEquals(45678, savedContact.peerPort)
+
+        val thread = engine.createOrOpenDirectChat(publicProfile)
+        val expectedShared = KeystoreCryptoManager.deriveSharedSecretHex(
+            aliceKeys.privateKeyBase64,
+            bobKeys.publicKeyBase64
+        )
+        assertEquals(expectedShared, thread.sharedKeyHex)
+        assertTrue(thread.e2eeEnabled)
+    }
+
+    @Test
+    fun `CHAT_MESSAGE decrypts cleanly with shared ECDH key and DELIVERY_ACK promotes status`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = TogetherDatabase.getInstance(context)
+        val ts = System.currentTimeMillis()
+        val aliceUid = "tg_alice_msg_$ts"
+        val bobUid = "tg_bob_msg_$ts"
+        val aliceKeys = KeystoreCryptoManager.generateEcdhKeyPair()
+        val bobKeys = KeystoreCryptoManager.generateEcdhKeyPair()
+
+        db.accountDao().upsert(
+            LocalAccountEntity(
+                uid = aliceUid,
+                username = "alicem_$ts",
+                usernameLower = "alicem_$ts",
+                displayName = "Alice M",
+                countryCode = "+1",
+                phoneNumber = "555${(ts + 1) % 10000000}",
+                e164Phone = "+1555${(ts + 1) % 10000000}",
+                phoneHash = "ham_$ts",
+                passwordSalt = "salt",
+                passwordHash = "hash",
+                ecdhPublicKey = aliceKeys.publicKeyBase64,
+                ecdhPrivateKeyEnc = KeystoreCryptoManager.sealWithKeystore(aliceKeys.privateKeyBase64),
+                authMode = "TESTING"
+            )
+        )
+
+        val engine = TogetherP2pEngine(context)
+        engine.setActiveUidForTest(aliceUid)
+
+        val chatId = engine.buildDirectChatId(aliceUid, bobUid)
+        val sharedKeyHex = KeystoreCryptoManager.deriveSharedSecretHex(
+            aliceKeys.privateKeyBase64,
+            bobKeys.publicKeyBase64
+        )!!
+        val fp = KeystoreCryptoManager.formatPublicKeyFingerprint(bobKeys.publicKeyBase64)
+        val secretText = "Hello live from Phone B!"
+        val encryptedBody = CryptoManager.encryptMessage(secretText, chatId, fp, sharedKeyHex)
+        val msgId = "msg_in_$ts"
+
+        val incomingEnv = P2pEnvelope(
+            packetId = "chat_pkt_$ts",
+            type = P2pPacketTypes.CHAT_MESSAGE,
+            senderUid = bobUid,
+            senderName = "Bob M",
+            senderUsername = "bobm_$ts",
+            senderPublicKey = bobKeys.publicKeyBase64,
+            targetUid = aliceUid,
+            chatId = chatId,
+            payloadJson = JSONObject()
+                .put("messageId", msgId)
+                .put("chatId", chatId)
+                .put("chatType", "DIRECT")
+                .put("memberUids", JSONArray(listOf(aliceUid, bobUid)))
+                .put("senderName", "Bob M")
+                .put("messageType", "TEXT")
+                .put("body", encryptedBody)
+                .put("encrypted", true)
+                .put("e2eeFingerprint", fp)
+                .put("createdAtMs", ts)
+                .toString()
+        )
+
+        engine.handleIncomingEnvelope(incomingEnv, viaDirectLan = true)
+
+        val savedThread = db.chatDao().getChat(aliceUid, chatId)
+        assertNotNull(savedThread)
+        assertEquals(secretText, savedThread!!.lastMessageText)
+        assertEquals(sharedKeyHex, savedThread.sharedKeyHex)
+
+        // Now verify DELIVERY_ACK promotes SENT -> DELIVERED -> READ (and never downgrades READ -> DELIVERED)
+        val outMsgId = "msg_out_$ts"
+        db.chatDao().upsertMessage(
+            com.example.data.local.MessageEntity(
+                id = outMsgId,
+                ownerUid = aliceUid,
+                chatId = chatId,
+                senderId = aliceUid,
+                senderName = "Alice M",
+                memberUidsCsv = "$aliceUid,$bobUid",
+                messageType = "TEXT",
+                body = "Hi Bob!",
+                encrypted = false,
+                deliveryStatus = "SENT",
+                createdAtMs = ts,
+                updatedAtMs = ts
+            )
+        )
+
+        engine.handleIncomingEnvelope(
+            P2pEnvelope(
+                packetId = "ack_d_$ts",
+                type = P2pPacketTypes.DELIVERY_ACK,
+                senderUid = bobUid,
+                senderName = "Bob M",
+                targetUid = aliceUid,
+                chatId = chatId,
+                payloadJson = JSONObject().put("messageIds", JSONArray().put(outMsgId)).put("status", "DELIVERED").toString()
+            ),
+            viaDirectLan = true
+        )
+        assertEquals("DELIVERED", db.chatDao().getMessage(aliceUid, outMsgId)?.deliveryStatus)
+
+        engine.handleIncomingEnvelope(
+            P2pEnvelope(
+                packetId = "ack_r_$ts",
+                type = P2pPacketTypes.DELIVERY_ACK,
+                senderUid = bobUid,
+                senderName = "Bob M",
+                targetUid = aliceUid,
+                chatId = chatId,
+                payloadJson = JSONObject().put("messageIds", JSONArray().put(outMsgId)).put("status", "READ").toString()
+            ),
+            viaDirectLan = true
+        )
+        assertEquals("READ", db.chatDao().getMessage(aliceUid, outMsgId)?.deliveryStatus)
+
+        engine.handleIncomingEnvelope(
+            P2pEnvelope(
+                packetId = "ack_stale_d_$ts",
+                type = P2pPacketTypes.DELIVERY_ACK,
+                senderUid = bobUid,
+                senderName = "Bob M",
+                targetUid = aliceUid,
+                chatId = chatId,
+                payloadJson = JSONObject().put("messageIds", JSONArray().put(outMsgId)).put("status", "DELIVERED").toString()
+            ),
+            viaDirectLan = true
+        )
+        assertEquals("READ", db.chatDao().getMessage(aliceUid, outMsgId)?.deliveryStatus)
+    }
+
+    @Test
+    fun `sendTypingIndicator deduplicates repeated false and throttles rapid true calls`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = TogetherDatabase.getInstance(context)
+        val ts = System.currentTimeMillis()
+        val aliceUid = "tg_alice_typ_$ts"
+        val bobUid = "tg_bob_typ_$ts"
+        val aliceKeys = KeystoreCryptoManager.generateEcdhKeyPair()
+
+        db.accountDao().upsert(
+            LocalAccountEntity(
+                uid = aliceUid,
+                username = "alicet_$ts",
+                usernameLower = "alicet_$ts",
+                displayName = "Alice T",
+                countryCode = "+1",
+                phoneNumber = "555${(ts + 2) % 10000000}",
+                e164Phone = "+1555${(ts + 2) % 10000000}",
+                phoneHash = "hat_$ts",
+                passwordSalt = "salt",
+                passwordHash = "hash",
+                ecdhPublicKey = aliceKeys.publicKeyBase64,
+                ecdhPrivateKeyEnc = KeystoreCryptoManager.sealWithKeystore(aliceKeys.privateKeyBase64),
+                authMode = "TESTING"
+            )
+        )
+
+        val engine = TogetherP2pEngine(context)
+        engine.setActiveUidForTest(aliceUid)
+        val chat = com.example.data.local.ChatThreadEntity(
+            id = engine.buildDirectChatId(aliceUid, bobUid),
+            ownerUid = aliceUid,
+            chatType = "DIRECT",
+            title = "Bob T",
+            createdBy = aliceUid,
+            memberUidsCsv = "$aliceUid,$bobUid"
+        )
+        val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+        val beforeCount = db.usageMetricDao().getMetric(today)?.relayRequests ?: 0L
+
+        // Initial false must be ignored completely (no relay request)
+        engine.sendTypingIndicator(chat, typing = false)
+        // Multiple rapid true calls should NOT flood the relay via dispatchEnvelope
+        engine.sendTypingIndicator(chat, typing = true)
+        engine.sendTypingIndicator(chat, typing = true)
+        engine.sendTypingIndicator(chat, typing = true)
+
+        val afterCount = db.usageMetricDao().getMetric(today)?.relayRequests ?: 0L
+        assertTrue("Typing must not flood relay requests (delta=${afterCount - beforeCount})", (afterCount - beforeCount) <= 2L)
     }
 }

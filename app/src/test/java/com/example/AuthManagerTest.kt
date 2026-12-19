@@ -6,8 +6,10 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.CryptoManager
 import com.example.core.KeystoreCryptoManager
+import com.example.core.TogetherNumberCategory
 import com.example.data.AuthRepository
-import com.example.data.TogetherAuthMode
+import com.example.data.GoogleAuthIdentity
+import com.example.data.LoginOutcome
 import com.example.data.findActivity
 import com.example.data.local.TogetherDatabase
 import com.example.data.normalizeUsernameInput
@@ -40,7 +42,13 @@ class AuthManagerTest {
         db = Room.inMemoryDatabaseBuilder(context, TogetherDatabase::class.java)
             .allowMainThreadQueries()
             .build()
-        authRepo = AuthRepository(context, db.accountDao(), db.settingsDao())
+        authRepo = AuthRepository(
+            context = context,
+            accountDao = db.accountDao(),
+            settingsDao = db.settingsDao(),
+            securityDao = db.securityDao(),
+            marketplaceDao = db.numberMarketplaceDao()
+        )
     }
 
     @After
@@ -73,66 +81,64 @@ class AuthManagerTest {
     }
 
     @Test
-    fun `registerAccount login and session persistence work without Google Sign-In or OTP`() = runBlocking {
-        val regResult = authRepo.registerAccount(
+    fun `google registration login and session persistence work without mobile numbers`() = runBlocking {
+        val google = GoogleAuthIdentity(
+            googleSub = "google_ali_01",
+            email = "ali.dev@gmail.com",
+            displayName = "Ali Khan",
+            firebaseUid = "uid_ali_01"
+        )
+        val regResult = authRepo.completeGoogleRegistration(
+            googleIdentity = google,
             displayName = "Ali Khan",
             username = "@Ali_Dev",
-            countryCode = "+92",
-            phoneNumber = "3001234567",
             password = "password123",
-            bio = "Testing Phone A",
-            photoUri = null,
-            authMode = TogetherAuthMode.TESTING
+            selectedTogetherNumber = "9300123456",
+            selectedCategory = TogetherNumberCategory.NORMAL,
+            bio = "Testing Phone A"
         )
         assertTrue(regResult.isSuccess)
         val account = regResult.getOrThrow()
         assertEquals("ali_dev", account.username)
-        assertEquals("+923001234567", account.e164Phone)
+        assertEquals("9300123456", account.togetherNumber)
+        assertEquals("", account.e164Phone)
 
         // Session restores cleanly
         assertEquals(account.uid, authRepo.restoreActiveSessionUid())
 
-        // Logout clears session, login with username or phone restores it
+        // Logout clears session
         authRepo.logout(account.uid)
         assertNull(authRepo.restoreActiveSessionUid())
 
-        val loginByUser = authRepo.loginWithUsernameOrPhone(
-            identifier = "ali_dev",
-            countryCode = "+92",
-            password = "password123",
-            usePhoneMode = false,
-            authMode = TogetherAuthMode.TESTING
-        )
-        assertTrue(loginByUser.isSuccess)
+        // Username & Together Number logins restore the exact same session
+        val loginByUser = authRepo.authenticateWithUsername("ali_dev", "password123")
+        assertTrue(loginByUser is LoginOutcome.Success)
         assertEquals(account.uid, authRepo.restoreActiveSessionUid())
 
-        val wrongPw = authRepo.loginWithUsernameOrPhone(
-            identifier = "3001234567",
-            countryCode = "+92",
-            password = "wrong_password",
-            usePhoneMode = true,
-            authMode = TogetherAuthMode.TESTING
-        )
-        assertTrue(wrongPw.isFailure)
+        val wrongPw = authRepo.authenticateWithTogetherNumber("9300123456", "wrong_password")
+        assertTrue(wrongPw is LoginOutcome.Failure)
     }
 
     @Test
-    fun `PeerIdentityCard QR URI round-trip preserves identity and LAN coordinates`() {
+    fun `PeerIdentityCard QR URI round-trip preserves Together Number identity and LAN coordinates`() {
         val card = PeerIdentityCard(
             uid = "tg_1234567890abcdef",
             username = "sara_99",
             displayName = "Sara Ahmed",
-            phoneHash = "abc123",
-            phoneMasked = "+92****67",
+            phoneHash = "",
+            phoneMasked = "9123456789",
             ecdhPublicKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
             lanIp = "192.168.1.42",
-            lanPort = 45678
+            lanPort = 45678,
+            togetherNumber = "9123456789",
+            togetherNumberCategory = "NORMAL"
         )
         val parsed = PeerIdentityCard.fromQrString(card.toQrUri())
         assertNotNull(parsed)
         assertEquals(card.uid, parsed?.uid)
         assertEquals(card.username, parsed?.username)
         assertEquals(card.displayName, parsed?.displayName)
+        assertEquals(card.togetherNumber, parsed?.togetherNumber)
         assertEquals(card.ecdhPublicKey, parsed?.ecdhPublicKey)
         assertEquals("192.168.1.42", parsed?.lanIp)
         assertEquals(45678, parsed?.lanPort)
@@ -147,21 +153,5 @@ class AuthManagerTest {
         val wrapped = ContextWrapper(ContextWrapper(activity))
         assertEquals(activity, wrapped.findActivity())
         assertNull(context.findActivity())
-    }
-
-    @Test
-    fun `registerAccount succeeds without Firebase API key errors even if PRODUCTION mode is passed`() = runBlocking {
-        val result = authRepo.registerAccount(
-            displayName = "Jahangir Ahmed",
-            username = "@jangi",
-            countryCode = "+92",
-            phoneNumber = "3404141454",
-            password = "password123",
-            bio = "Experiencing Together",
-            photoUri = null,
-            authMode = TogetherAuthMode.PRODUCTION
-        )
-        assertTrue(result.isSuccess)
-        assertEquals("jangi", result.getOrThrow().username)
     }
 }

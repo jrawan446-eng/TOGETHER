@@ -216,7 +216,7 @@ fun ContactsTabScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(myProfile.displayName, style = MaterialTheme.typography.titleLarge)
                             Text(
-                                text = "@${myProfile.username} • ${myProfile.e164Phone.ifBlank { "No phone set" }}",
+                                text = "@${myProfile.username} • #${myProfile.togetherNumber.ifBlank { "Pending" }} (${myProfile.togetherNumberCategory})",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = AquaTeal
                             )
@@ -290,7 +290,7 @@ fun ContactsTabScreen(
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
-                        placeholder = { Text("Search @username or +phone...") },
+                        placeholder = { Text("Search @username or Together #...") },
                         leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
@@ -328,31 +328,13 @@ fun ContactsTabScreen(
                     }
                     OutlinedButton(
                         onClick = {
-                            val granted = ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.READ_CONTACTS
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (granted) onSyncDeviceContacts()
-                            else contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("sync_device_contacts_button")
-                    ) {
-                        Icon(Icons.Default.Contacts, contentDescription = null, modifier = Modifier.size(17.dp))
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text("Contacts", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                    }
-                    OutlinedButton(
-                        onClick = {
                             val handle = myProfile?.username?.let { "@$it" } ?: "me"
+                            val tn = myProfile?.togetherNumber?.takeIf { it.isNotBlank() }?.let { " (#$it)" }.orEmpty()
                             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                 type = "text/plain"
                                 putExtra(
                                     Intent.EXTRA_TEXT,
-                                    "Join me on TOGETHER — P2P encrypted chat, Dual Screen Mode, and Watch Together. Find me as $handle!"
+                                    "Join me on TOGETHER — E2EE chat, Dual Screen Mode, and Watch Together. Find me as $handle$tn!"
                                 )
                             }
                             context.startActivity(Intent.createChooser(shareIntent, "Invite to TOGETHER"))
@@ -428,7 +410,9 @@ fun ContactsTabScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "@${contact.username} ${if (isBlocked) "• Blocked" else ""}",
+                                        text = "@${contact.username}" +
+                                            (if (contact.phoneLabel.isNotBlank()) " • #${contact.phoneLabel}" else "") +
+                                            (if (isBlocked) " • Blocked" else ""),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = if (isBlocked) CoralRose else MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
@@ -487,42 +471,7 @@ fun ContactsTabScreen(
             }
         }
 
-        // Device Contacts Synced
-        if (deviceContacts.isNotEmpty()) {
-            item {
-                Text("Phone Book (${deviceContacts.size})", style = MaterialTheme.typography.titleSmall, color = AquaTeal)
-            }
-            items(deviceContacts.take(15), key = { it.normalizedE164 }) { dc ->
-                val matched = directoryUsers.firstOrNull { it.phoneHash == dc.phoneHash && it.phoneHash.isNotBlank() }
-                GlassCard {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(dc.name, style = MaterialTheme.typography.titleSmall)
-                            Text(dc.normalizedE164, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        if (matched != null) {
-                            Button(onClick = { onStartChat(matched) }) {
-                                Text("Chat")
-                            }
-                        } else {
-                            TextButton(onClick = {
-                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_TEXT, "Hey ${dc.name}, join me on TOGETHER!")
-                                }
-                                context.startActivity(Intent.createChooser(shareIntent, "Invite ${dc.name}"))
-                            }) {
-                                Text("Invite")
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Global Directory Preview (Together Number identity only — no phone book sync)
 
         // Global Directory Preview
         val others = directoryUsers.filter { it.userId != currentUserId }
@@ -556,7 +505,7 @@ private fun DirectoryProfileRow(
             Column(modifier = Modifier.weight(1f)) {
                 Text(profile.displayName, style = MaterialTheme.typography.titleSmall)
                 Text(
-                    text = "@${profile.username} ${if (profile.phoneMasked.isNotBlank()) "• ${profile.phoneMasked}" else ""}",
+                    text = "@${profile.username}" + (if (profile.togetherNumber.isNotBlank()) " • #${profile.togetherNumber}" else ""),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

@@ -27,6 +27,8 @@ import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -36,6 +38,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,9 +71,81 @@ fun CallsTabScreen(
     callSessionsState: UiState<List<CallSession>>,
     contacts: List<ContactEntry>,
     onStartCall: (title: String, callType: String, memberUids: List<String>, screenShareInitial: Boolean) -> Unit,
-    onOpenCall: (String) -> Unit
+    onOpenCall: (String) -> Unit,
+    onNoContactsPrompt: () -> Unit = {}
 ) {
     var filter by remember { mutableStateOf("ALL") }
+    var pendingCallMode by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+    fun launchWithPeerChoice(callType: String, screenShareInitial: Boolean) {
+        when {
+            contacts.isEmpty() -> onNoContactsPrompt()
+            callType == "GROUP_VIDEO" -> {
+                onStartCall("Group Video Lounge", "GROUP_VIDEO", contacts.take(5).map { it.contactUid }, false)
+            }
+            contacts.size == 1 -> {
+                val peer = contacts.first()
+                val title = if (callType == "DUAL_SCREEN") "Dual Screen: ${peer.displayName}" else peer.displayName
+                onStartCall(title, callType, listOf(peer.contactUid), screenShareInitial)
+            }
+            else -> {
+                pendingCallMode = callType to screenShareInitial
+            }
+        }
+    }
+
+    pendingCallMode?.let { (callType, shareInitial) ->
+        AlertDialog(
+            onDismissRequest = { pendingCallMode = null },
+            title = {
+                Text(
+                    when (callType) {
+                        "VOICE" -> "Start Voice Call"
+                        "DUAL_SCREEN" -> "Launch Dual Screen"
+                        else -> "Start Video Call"
+                    }
+                )
+            },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 260.dp)) {
+                    items(contacts, key = { it.contactUid }) { contact ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    pendingCallMode = null
+                                    val title = if (callType == "DUAL_SCREEN") {
+                                        "Dual Screen: ${contact.displayName}"
+                                    } else {
+                                        contact.displayName
+                                    }
+                                    onStartCall(title, callType, listOf(contact.contactUid), shareInitial)
+                                }
+                                .padding(vertical = 10.dp, horizontal = 4.dp)
+                                .testTag("call_pick_peer_${contact.contactUid}"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PresenceAvatar(contact.displayName, contact.avatarColorHex, true, 38.dp)
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(contact.displayName, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = "@${contact.username}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pendingCallMode = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
@@ -102,42 +177,26 @@ fun CallsTabScreen(
                         label = "Voice",
                         tint = AquaTeal,
                         modifier = Modifier.weight(1f).testTag("quick_voice_call_button"),
-                        onClick = {
-                            val first = contacts.firstOrNull()
-                            onStartCall(first?.displayName ?: "Voice Room", "VOICE", listOfNotNull(first?.contactUid), false)
-                        }
+                        onClick = { launchWithPeerChoice("VOICE", false) }
                     )
                     CallQuickButton(
                         icon = Icons.Default.Videocam,
                         label = "Video",
                         tint = ElectricIndigo,
                         modifier = Modifier.weight(1f).testTag("quick_video_call_button"),
-                        onClick = {
-                            val first = contacts.firstOrNull()
-                            onStartCall(first?.displayName ?: "HD Video Room", "VIDEO", listOfNotNull(first?.contactUid), false)
-                        }
+                        onClick = { launchWithPeerChoice("VIDEO", false) }
                     )
                     CallQuickButton(
                         icon = Icons.Default.Groups,
                         label = "Group",
                         tint = Color(0xFFA855F7),
                         modifier = Modifier.weight(1f).testTag("quick_group_call_button"),
-                        onClick = {
-                            onStartCall("Group Video Lounge", "GROUP_VIDEO", contacts.take(5).map { it.contactUid }, false)
-                        }
+                        onClick = { launchWithPeerChoice("GROUP_VIDEO", false) }
                     )
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 Button(
-                    onClick = {
-                        val first = contacts.firstOrNull()
-                        onStartCall(
-                            "Dual Screen: ${first?.displayName ?: "Live Session"}",
-                            "DUAL_SCREEN",
-                            listOfNotNull(first?.contactUid),
-                            true
-                        )
-                    },
+                    onClick = { launchWithPeerChoice("DUAL_SCREEN", true) },
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = AquaTeal, contentColor = Color.Black),
                     modifier = Modifier
