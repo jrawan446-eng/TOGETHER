@@ -311,7 +311,7 @@ class TogetherCoreFeaturesTest {
         composeRule.onNodeWithTag("qr_gallery_button").assertIsDisplayed()
 
         composeRule.onNodeWithTag("qr_manual_uri_input").performScrollTo().performTextInput(friendCard.toQrUri())
-        composeRule.onNodeWithText("Import Peer Identity").performScrollTo().performClick()
+        composeRule.onNodeWithText("Resolve Identity").performScrollTo().performClick()
 
         composeRule.onNodeWithText("Sara Ahmed").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Start Chat").performScrollTo().performClick()

@@ -124,9 +124,13 @@ import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Diamond
 import androidx.compose.material.icons.filled.DonutLarge
 import androidx.compose.material.icons.filled.Contacts
+import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.VideoLibrary
 import com.example.core.TogetherNumberEngine
 import com.example.ui.components.PresenceAvatar
 import com.example.ui.screens.AdminDashboardScreen
+import com.example.ui.screens.BusinessHubScreen
+import com.example.ui.screens.SocialFeedScreen
 import com.example.ui.screens.TogetherNumberMarketplaceScreen
 import com.example.ui.screens.TogetherStreamScreen
 import com.example.ui.screens.WorkDocumentEditorScreen
@@ -136,6 +140,7 @@ import com.example.viewmodel.AiAssistantViewModel
 import com.example.viewmodel.ChatViewModel
 import com.example.viewmodel.MainViewModel
 import com.example.viewmodel.PlatformViewModel
+import com.example.viewmodel.SocialAndBusinessViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -255,7 +260,6 @@ private fun UnauthenticatedAuthHost(
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AuthenticatedTogetherApp(
     uid: String,
@@ -265,19 +269,68 @@ private fun AuthenticatedTogetherApp(
     onAccountDeleted: () -> Unit
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val engine = remember(uid) { TogetherP2pEngine(context) }
-    val geminiRepository = remember { GeminiAiRepository() }
+    val appContext = remember(context) { context.applicationContext }
+    var engine by remember(uid) { mutableStateOf<TogetherP2pEngine?>(null) }
 
     LaunchedEffect(uid) {
-        engine.startForUser(uid)
-    }
-
-    DisposableEffect(uid) {
-        onDispose {
-            engine.stop()
+        val created = withContext(Dispatchers.IO) {
+            TogetherP2pEngine(appContext)
+        }
+        engine = created
+        withContext(Dispatchers.IO) {
+            created.startForUser(uid)
         }
     }
+
+    val readyEngine = engine
+    if (readyEngine == null) {
+        TogetherTheme(darkTheme = true) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "TOGETHER",
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = ElectricIndigo
+                )
+            }
+        }
+        return
+    }
+
+    DisposableEffect(uid, readyEngine) {
+        onDispose {
+            readyEngine.stop()
+        }
+    }
+
+    AuthenticatedTogetherAppContent(
+        uid = uid,
+        engine = readyEngine,
+        database = database,
+        authRepository = authRepository,
+        onSignOut = onSignOut,
+        onAccountDeleted = onAccountDeleted
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AuthenticatedTogetherAppContent(
+    uid: String,
+    engine: TogetherP2pEngine,
+    database: TogetherDatabase,
+    authRepository: AuthRepository,
+    onSignOut: () -> Unit,
+    onAccountDeleted: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val geminiRepository = remember { GeminiAiRepository() }
 
     val mainViewModel: MainViewModel = viewModel(
         key = "main_$uid",
@@ -303,6 +356,20 @@ private fun AuthenticatedTogetherApp(
             initializer { PlatformViewModel(engine, uid) }
         }
     )
+    val socialBizVm: SocialAndBusinessViewModel = viewModel(
+        key = "socialbiz_$uid",
+        factory = viewModelFactory {
+            initializer {
+                SocialAndBusinessViewModel(
+                    context = context.applicationContext,
+                    socialPostDao = database.socialPostDao(),
+                    businessCatalogDao = database.businessCatalogDao(),
+                    workDao = database.workDao(),
+                    currentUserId = uid
+                )
+            }
+        }
+    )
 
     val hardwareManager = remember(uid) { AudioCallHardwareManager(context) }
     DisposableEffect(uid) {
@@ -318,6 +385,8 @@ private fun AuthenticatedTogetherApp(
     val myProfileState by mainViewModel.myProfile.collectAsStateWithLifecycle()
     val contactsState by mainViewModel.contacts.collectAsStateWithLifecycle()
     val directoryState by mainViewModel.directoryUsers.collectAsStateWithLifecycle()
+    val incomingFriendRequests by mainViewModel.incomingFriendRequests.collectAsStateWithLifecycle()
+    val outgoingFriendRequests by mainViewModel.outgoingFriendRequests.collectAsStateWithLifecycle()
     val searchResults by mainViewModel.searchResults.collectAsStateWithLifecycle()
     val isSearching by mainViewModel.isSearching.collectAsStateWithLifecycle()
     val deviceContacts by mainViewModel.deviceContacts.collectAsStateWithLifecycle()
@@ -359,6 +428,20 @@ private fun AuthenticatedTogetherApp(
     val activeWatchChatMessages by platformViewModel.activeWatchChatMessages.collectAsStateWithLifecycle()
     val platformMessage by platformViewModel.platformMessage.collectAsStateWithLifecycle()
 
+    val socialPosts by socialBizVm.allPosts.collectAsStateWithLifecycle()
+    val mySocialPosts by socialBizVm.myPosts.collectAsStateWithLifecycle()
+    val socialComments by socialBizVm.activeComments.collectAsStateWithLifecycle()
+    val socialUploadState by socialBizVm.uploadState.collectAsStateWithLifecycle()
+    val socialHasMore by socialBizVm.hasMorePosts.collectAsStateWithLifecycle()
+    val socialLoadingMore by socialBizVm.loadingMorePosts.collectAsStateWithLifecycle()
+    val publicBusinesses by socialBizVm.publicBusinesses.collectAsStateWithLifecycle()
+    val myBusinessProfile by socialBizVm.myBusinessProfile.collectAsStateWithLifecycle()
+    val myCatalogProducts by socialBizVm.myCatalogProducts.collectAsStateWithLifecycle()
+    val storefrontProducts by socialBizVm.publishedStorefrontProducts.collectAsStateWithLifecycle()
+    val socialBizMessage by socialBizVm.statusMessage.collectAsStateWithLifecycle()
+    val googleAccessToken by socialBizVm.googleAccessToken.collectAsStateWithLifecycle()
+    val googleSyncBusy by socialBizVm.googleBusy.collectAsStateWithLifecycle()
+
     val selectedChat by chatViewModel.selectedChat.collectAsStateWithLifecycle()
     val messagesState by chatViewModel.messagesState.collectAsStateWithLifecycle()
     val replyTarget by chatViewModel.replyTarget.collectAsStateWithLifecycle()
@@ -393,6 +476,8 @@ private fun AuthenticatedTogetherApp(
     var qrScreenOpen by remember { mutableStateOf(false) }
     var profileHubOpen by remember { mutableStateOf(false) }
     var statusHubOpen by remember { mutableStateOf(false) }
+    var socialHubOpen by remember { mutableStateOf(false) }
+    var streamHubOpen by remember { mutableStateOf(false) }
     var marketplaceOpen by remember { mutableStateOf(false) }
     var adminPanelOpen by remember { mutableStateOf(false) }
     var showEditProfileDialog by remember { mutableStateOf(false) }
@@ -405,6 +490,13 @@ private fun AuthenticatedTogetherApp(
 
     LaunchedEffect(activeWatchRoomId) {
         platformViewModel.setActiveWatchChatRoom(activeWatchRoomId)
+    }
+
+    val friendUidsSet = remember(contactsList) { contactsList.map { it.contactUid }.toSet() }
+    val blockedUidsSet = remember(myProfile?.blockedUids) { myProfile?.blockedUids.orEmpty().toSet() }
+
+    LaunchedEffect(uid, friendUidsSet.size, blockedUidsSet.size) {
+        socialBizVm.startCloudSync(friendUidsSet, blockedUidsSet)
     }
 
     val myIdentityCard by produceState<PeerIdentityCard?>(initialValue = null, myAccount, nearbyLanPeers) {
@@ -427,13 +519,14 @@ private fun AuthenticatedTogetherApp(
 
     val snackbarHostState = remember { SnackbarHostState() }
 
-    LaunchedEffect(bannerMessage, chatError, platformMessage) {
-        val msg = bannerMessage ?: chatError ?: platformMessage
+    LaunchedEffect(bannerMessage, chatError, platformMessage, socialBizMessage) {
+        val msg = bannerMessage ?: chatError ?: platformMessage ?: socialBizMessage
         if (!msg.isNullOrBlank()) {
             snackbarHostState.showSnackbar(msg)
             mainViewModel.clearBanner()
             chatViewModel.clearError()
             platformViewModel.clearMessage()
+            socialBizVm.clearMessage()
         }
     }
 
@@ -511,7 +604,7 @@ private fun AuthenticatedTogetherApp(
                 contacts = contactsList,
                 isUploading = statusUploading,
                 uploadError = statusUploadError,
-                onPost = { caption, mediaType, imageBase64, videoUri, videoDurationMs, bgColorHex, visibility, allowedUids, excludedUids ->
+                onPost = { idempotencyKey, caption, mediaType, imageBase64, videoUri, videoDurationMs, bgColorHex, visibility, allowedUids, excludedUids ->
                     if (statusUploading) return@UploadStatusDialog
                     statusUploading = true
                     statusUploadError = null
@@ -525,6 +618,7 @@ private fun AuthenticatedTogetherApp(
                         visibility = visibility,
                         allowedUids = allowedUids,
                         excludedUids = excludedUids,
+                        idempotencyKey = idempotencyKey,
                         onError = { err ->
                             statusUploading = false
                             statusUploadError = err
@@ -533,6 +627,7 @@ private fun AuthenticatedTogetherApp(
                             statusUploading = false
                             statusUploadError = null
                             showUploadStatusDialog = false
+                            currentTab = TogetherTab.STATUS
                         }
                     )
                 },
@@ -618,12 +713,19 @@ private fun AuthenticatedTogetherApp(
                                 }
                             },
                             actions = {
-                                // Top-Right Status Access (Req 10 & 17)
+                                // Top-Right Social & Shorts Feed Access (Sections 27-30)
                                 IconButton(
-                                    onClick = { statusHubOpen = true },
-                                    modifier = Modifier.testTag("top_status_button")
+                                    onClick = { socialHubOpen = true },
+                                    modifier = Modifier.testTag("top_social_button")
                                 ) {
-                                    Icon(Icons.Default.DonutLarge, contentDescription = "Status Stories", tint = AmberGold)
+                                    Icon(Icons.Default.VideoLibrary, contentDescription = "Social Posts & Shorts", tint = ElectricIndigo)
+                                }
+                                // Top-Right Stream & Watch Access (moved out of bottom bar for Status/Business tabs)
+                                IconButton(
+                                    onClick = { streamHubOpen = true },
+                                    modifier = Modifier.testTag("top_stream_button")
+                                ) {
+                                    Icon(Icons.Default.PlayCircle, contentDescription = "Stream & Watch Together", tint = AmberGold)
                                 }
                                 IconButton(
                                     onClick = { qrScreenOpen = true },
@@ -642,6 +744,22 @@ private fun AuthenticatedTogetherApp(
                                         expanded = topMenuExpanded,
                                         onDismissRequest = { topMenuExpanded = false }
                                     ) {
+                                        DropdownMenuItem(
+                                            text = { Text("Social & Shorts") },
+                                            leadingIcon = { Icon(Icons.Default.VideoLibrary, contentDescription = null, tint = ElectricIndigo) },
+                                            onClick = {
+                                                topMenuExpanded = false
+                                                socialHubOpen = true
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Stream & Watch Rooms") },
+                                            leadingIcon = { Icon(Icons.Default.PlayCircle, contentDescription = null, tint = AmberGold) },
+                                            onClick = {
+                                                topMenuExpanded = false
+                                                streamHubOpen = true
+                                            }
+                                        )
                                         DropdownMenuItem(
                                             text = { Text("Contacts & People") },
                                             leadingIcon = { Icon(Icons.Default.Contacts, contentDescription = null, tint = AquaTeal) },
@@ -880,16 +998,70 @@ private fun AuthenticatedTogetherApp(
                                         onOpenWorkspace = { wsId -> mainViewModel.openWorkspace(wsId) }
                                     )
 
-                                    TogetherTab.WORK -> WorkHubScreen(
-                                        businessProfile = businessProfile,
+                                    TogetherTab.WORK -> BusinessHubScreen(
+                                        currentUserId = uid,
+                                        myTogetherNumber = myProfile?.togetherNumber.orEmpty(),
+                                        myCountryIso = myProfile?.togetherCountryIso ?: "PK",
+                                        businessProfile = myBusinessProfile ?: businessProfile,
+                                        publicBusinesses = publicBusinesses,
+                                        myProducts = myCatalogProducts,
+                                        storefrontProducts = storefrontProducts,
+                                        chats = chatList,
+                                        socialPostCount = mySocialPosts.size,
                                         documents = workDocuments,
                                         spreadsheets = workSpreadsheets,
                                         files = workspaceFiles,
                                         workspacesState = workspacesState,
                                         contacts = contactsList,
-                                        onSaveBusinessProfile = { c, ind, web, em, desc ->
-                                            platformViewModel.saveBusinessProfile(c, ind, web, em, desc)
+                                        onSaveBusinessProfile = { prof -> socialBizVm.saveBusinessProfile(prof) },
+                                        onSaveProduct = { prod -> socialBizVm.saveProduct(prod) },
+                                        onDeleteProduct = { prod -> socialBizVm.deleteProduct(prod) },
+                                        onTogglePublished = { prod, pub -> socialBizVm.setProductPublished(prod, pub) },
+                                        onMoveProduct = { prod, delta -> socialBizVm.moveProduct(prod, delta) },
+                                        onAskAboutProduct = { prod, note ->
+                                            val biz = publicBusinesses.firstOrNull { it.ownerUid == prod.businessOwnerUid }
+                                            val targetProfile = com.example.model.PublicProfile(
+                                                userId = prod.businessOwnerUid,
+                                                displayName = biz?.companyName?.ifBlank { prod.businessName } ?: prod.businessName.ifBlank { "Business" },
+                                                username = biz?.companyName?.lowercase()?.replace(" ", "_")?.take(24) ?: "business",
+                                                usernameLower = biz?.companyName?.lowercase()?.replace(" ", "_")?.take(24) ?: "business",
+                                                togetherNumber = biz?.togetherNumber.orEmpty(),
+                                                togetherCountryIso = biz?.togetherCountryIso ?: "PK"
+                                            )
+                                            socialBizVm.recordProductInquiry(prod.productId)
+                                            mainViewModel.addContactAndOpenChat(targetProfile) { chatId ->
+                                                val thread = chatList.firstOrNull { it.id == chatId }
+                                                    ?: ChatThread(
+                                                        id = chatId,
+                                                        chatType = "DIRECT",
+                                                        title = targetProfile.displayName,
+                                                        memberUids = listOf(uid, prod.businessOwnerUid)
+                                                    )
+                                                chatViewModel.selectChat(thread)
+                                                val payloadJson = socialBizVm.buildProductMessageJson(prod, note)
+                                                chatViewModel.sendTextOrMediaMessage(
+                                                    context = context,
+                                                    chat = thread,
+                                                    messageType = "PRODUCT",
+                                                    plainBody = payloadJson,
+                                                    mediaName = prod.name,
+                                                    mediaMeta = prod.productId
+                                                )
+                                            }
                                         },
+                                        onShareProductToChat = { prod, chat ->
+                                            val payloadJson = socialBizVm.buildProductMessageJson(prod, "Shared from catalog")
+                                            chatViewModel.selectChat(chat)
+                                            chatViewModel.sendTextOrMediaMessage(
+                                                context = context,
+                                                chat = chat,
+                                                messageType = "PRODUCT",
+                                                plainBody = payloadJson,
+                                                mediaName = prod.name,
+                                                mediaMeta = prod.productId
+                                            )
+                                        },
+                                        onOpenChat = { chat -> chatViewModel.selectChat(chat) },
                                         onCreateDocument = { title -> platformViewModel.createWordDocument(title) },
                                         onOpenDocument = { id -> platformViewModel.openDocument(id) },
                                         onDeleteDocument = { id -> platformViewModel.deleteWordDocument(id) },
@@ -912,18 +1084,20 @@ private fun AuthenticatedTogetherApp(
                                         }
                                     )
 
-                                    TogetherTab.STREAM -> TogetherStreamScreen(
-                                        watchRoomsState = watchRoomsState,
+                                    TogetherTab.STATUS -> StatusTabScreen(
+                                        statusesState = statusesState,
+                                        myProfile = myProfile,
                                         contacts = contactsList,
-                                        onCreateWatchRoom = { title, videoTitle, videoId, mode, privacy, members ->
-                                            mainViewModel.createWatchRoom(title, videoTitle, videoId, mode, privacy, members) {}
+                                        directoryUsers = directoryList,
+                                        currentUserId = uid,
+                                        myDisplayName = currentUserName,
+                                        onOpenUpload = { mode ->
+                                            uploadStatusInitialMode = mode
+                                            showUploadStatusDialog = true
                                         },
-                                        onOpenWatchRoom = { roomId -> mainViewModel.openWatchRoom(roomId) },
-                                        onJoinByCode = { code ->
-                                            val match = watchRooms.firstOrNull { it.inviteCode == code }
-                                            if (match != null) mainViewModel.openWatchRoom(match.id)
-                                            else mainViewModel.showBanner("No local room matched code $code. Ask host to invite you via P2P.")
-                                        }
+                                        onOpenGroup = { group -> activeStatusAuthorUid = group.authorUid },
+                                        onOpenPrivacy = { showStatusPrivacyDialog = true },
+                                        onDeleteStatus = { statusId -> mainViewModel.deleteStatus(statusId) }
                                     )
                                 }
                             }
@@ -948,6 +1122,8 @@ private fun AuthenticatedTogetherApp(
                     aiEnabled = appSettings.aiEnabled && appSettings.aiProvider != "NONE",
                     aiThinking = aiThinking,
                     transferProgress = webRtcState.lastTransferProgress,
+                    wallpaperPreset = appSettings.wallpaperPreset,
+                    myProducts = myCatalogProducts,
                     onBack = { chatViewModel.selectChat(null) },
                     onSearchChange = { chatViewModel.updateSearchQuery(it) },
                     onSendMessage = { type, body, mediaName, mediaMeta ->
@@ -992,7 +1168,8 @@ private fun AuthenticatedTogetherApp(
                             youtubeVideoId = "aqz-KE-bpKQ",
                             watchMode = "SYNC_VIDEO",
                             privacy = "FRIENDS",
-                            memberUids = syncedSelectedChat.memberUids
+                            memberUids = syncedSelectedChat.memberUids,
+                            conversationId = syncedSelectedChat.id
                         ) {}
                     },
                     onLaunchWorkspace = {
@@ -1091,6 +1268,49 @@ private fun AuthenticatedTogetherApp(
                 )
             }
 
+            // 4a. Social Posts & Vertical Shorts Overlay (Sections 27-30)
+            if (socialHubOpen) {
+                SocialFeedScreen(
+                    allPosts = socialPosts,
+                    currentUserId = uid,
+                    currentUserName = currentUserName,
+                    friendUids = friendUidsSet,
+                    blockedUids = blockedUidsSet,
+                    activeComments = socialComments,
+                    uploadState = socialUploadState,
+                    hasMorePages = socialHasMore,
+                    loadingMore = socialLoadingMore,
+                    onBack = { socialHubOpen = false },
+                    onLoadMore = { socialBizVm.loadMorePosts(friendUidsSet, blockedUidsSet) },
+                    onResetUploadState = { socialBizVm.socialRepository.resetUploadState() },
+                    onCreatePost = { type, caption, uris, videoUrl, audience ->
+                        socialBizVm.createSocialPost(
+                            authorName = currentUserName,
+                            authorUsername = myProfile?.username.orEmpty(),
+                            authorAvatarColorHex = myProfile?.avatarColorHex ?: "#6366F1",
+                            authorTogetherNumber = myProfile?.togetherNumber.orEmpty(),
+                            postType = type,
+                            caption = caption,
+                            selectedMediaUris = uris,
+                            externalVideoUrl = videoUrl,
+                            audience = audience,
+                            onComplete = {}
+                        )
+                    },
+                    onRetryUpload = { post -> socialBizVm.retryPostUpload(post) },
+                    onToggleLike = { post -> socialBizVm.toggleLike(post) },
+                    onOpenComments = { postId -> socialBizVm.openComments(postId) },
+                    onAddComment = { post, text, parentId ->
+                        socialBizVm.addComment(post, currentUserName, myProfile?.username.orEmpty(), text, parentId)
+                    },
+                    onSharePost = { post -> socialBizVm.recordShare(post) },
+                    onDeletePost = { post -> socialBizVm.deletePost(post) },
+                    onReport = { targetUid, postId, reason, details ->
+                        socialBizVm.reportPostOrUser(targetUid, postId, reason, details)
+                    }
+                )
+            }
+
             // 4b. Top-Right Dedicated Status Overlay (Req 10 & 17)
             if (statusHubOpen) {
                 androidx.activity.compose.BackHandler { statusHubOpen = false }
@@ -1124,6 +1344,49 @@ private fun AuthenticatedTogetherApp(
                             onOpenGroup = { group -> activeStatusAuthorUid = group.authorUid },
                             onOpenPrivacy = { showStatusPrivacyDialog = true },
                             onDeleteStatus = { statusId -> mainViewModel.deleteStatus(statusId) }
+                        )
+                    }
+                }
+            }
+
+            // 4b-ii. Stream & Watch Together Overlay (accessible from top bar & overflow menu)
+            if (streamHubOpen) {
+                androidx.activity.compose.BackHandler { streamHubOpen = false }
+                Surface(
+                    color = androidx.compose.material3.MaterialTheme.colorScheme.background,
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        TopAppBar(
+                            title = { Text("Stream & Watch Together") },
+                            navigationIcon = {
+                                IconButton(onClick = { streamHubOpen = false }, modifier = Modifier.testTag("stream_overlay_back")) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = "Back"
+                                    )
+                                }
+                            }
+                        )
+                        TogetherStreamScreen(
+                            watchRoomsState = watchRoomsState,
+                            contacts = contactsList,
+                            onCreateWatchRoom = { title, videoTitle, videoId, mode, privacy, members ->
+                                mainViewModel.createWatchRoom(title, videoTitle, videoId, mode, privacy, members) {}
+                            },
+                            onOpenWatchRoom = { roomId ->
+                                streamHubOpen = false
+                                mainViewModel.openWatchRoom(roomId)
+                            },
+                            onJoinByCode = { code ->
+                                val match = watchRooms.firstOrNull { it.inviteCode == code }
+                                if (match != null) {
+                                    streamHubOpen = false
+                                    mainViewModel.openWatchRoom(match.id)
+                                } else {
+                                    mainViewModel.showBanner("No local room matched code $code. Ask host to invite you via P2P.")
+                                }
+                            }
                         )
                     }
                 }
@@ -1191,6 +1454,8 @@ private fun AuthenticatedTogetherApp(
                             deviceContacts = deviceContacts,
                             lanPeersCount = nearbyLanPeers.size,
                             currentUserId = uid,
+                            incomingRequests = incomingFriendRequests,
+                            outgoingRequests = outgoingFriendRequests,
                             onSearchGlobal = { mainViewModel.searchGlobalUsers(it) },
                             onOpenQrDiscovery = {
                                 profileHubOpen = false
@@ -1222,6 +1487,10 @@ private fun AuthenticatedTogetherApp(
                                 }
                             },
                             onAddContact = { mainViewModel.addContactOnly(it) },
+                            onSendFriendRequest = { mainViewModel.sendFriendRequest(it) },
+                            onAcceptFriendRequest = { mainViewModel.acceptFriendRequest(it) },
+                            onRespondFriendRequest = { req, status -> mainViewModel.respondFriendRequest(req, status) },
+                            onRemoveFriend = { fUid, name -> mainViewModel.removeFriend(fUid, name) },
                             onStartChat = { profile ->
                                 profileHubOpen = false
                                 mainViewModel.addContactAndOpenChat(profile) { chatId ->
@@ -1260,7 +1529,7 @@ private fun AuthenticatedTogetherApp(
                 }
             }
 
-            // 4d. Word Document Editor Overlay (Req 20 & 23)
+            // 4d. Word Document Editor Overlay (Req 20, 23 & Part 3 Cloud Sync)
             if (activeDocument != null) {
                 WorkDocumentEditorScreen(
                     document = activeDocument,
@@ -1270,24 +1539,50 @@ private fun AuthenticatedTogetherApp(
                     onBack = { platformViewModel.openDocument(null) },
                     onSave = { title, blocks, snapshot ->
                         platformViewModel.saveWordDocument(activeDocument.id, title, blocks, snapshot)
+                        val updatedDoc = activeDocument.copy(
+                            title = title,
+                            contentJson = com.example.core.DocumentCodec.encode(blocks),
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                        socialBizVm.syncDocumentToCloud(updatedDoc)
                     },
-                    onShareMembers = { members -> platformViewModel.updateDocumentMembers(activeDocument.id, members) },
+                    onShareMembers = { members ->
+                        platformViewModel.updateDocumentMembers(activeDocument.id, members)
+                        socialBizVm.syncDocumentToCloud(activeDocument.copy(memberUidsCsv = members.joinToString(",")))
+                    },
                     onReturnToMeeting = { mainViewModel.setCallMinimized(false) }
                 )
             }
 
-            // 4e. Excel Spreadsheet Editor Overlay (Req 21 & 23)
+            // 4e. Excel Spreadsheet Editor Overlay (Req 21, 23 & Part 3 Cloud + Google Sheets API v4)
             if (activeSpreadsheet != null) {
                 WorkSpreadsheetEditorScreen(
                     spreadsheet = activeSpreadsheet,
                     versions = activeSheetVersions,
                     contacts = contactsList,
                     activeMeetingTitle = activeCall?.title,
+                    googleAccessToken = googleAccessToken,
+                    googleSyncBusy = googleSyncBusy,
                     onBack = { platformViewModel.openSpreadsheet(null) },
                     onSave = { title, data, snapshot ->
                         platformViewModel.saveSpreadsheet(activeSpreadsheet.id, title, data, snapshot)
+                        val updatedSheet = activeSpreadsheet.copy(
+                            title = title,
+                            sheetJson = data.toJsonString(),
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                        socialBizVm.syncSpreadsheetToCloud(updatedSheet)
                     },
-                    onShareMembers = { members -> platformViewModel.updateSpreadsheetMembers(activeSpreadsheet.id, members) },
+                    onShareMembers = { members ->
+                        platformViewModel.updateSpreadsheetMembers(activeSpreadsheet.id, members)
+                        socialBizVm.syncSpreadsheetToCloud(activeSpreadsheet.copy(memberUidsCsv = members.joinToString(",")))
+                    },
+                    onPullGoogleSheet = { gsId, gsRange, gsToken ->
+                        socialBizVm.linkAndPullGoogleSheet(activeSpreadsheet, gsId, gsRange, gsToken)
+                    },
+                    onPushGoogleSheet = { curData, gsId, gsRange, gsToken ->
+                        socialBizVm.pushToGoogleSheet(activeSpreadsheet, curData, gsId, gsRange, gsToken)
+                    },
                     onReturnToMeeting = { mainViewModel.setCallMinimized(false) }
                 )
             }
@@ -1296,15 +1591,18 @@ private fun AuthenticatedTogetherApp(
             if (marketplaceOpen) {
                 TogetherNumberMarketplaceScreen(
                     myTogetherNumber = myProfile?.togetherNumber.orEmpty(),
-                    myCategory = myProfile?.togetherNumberCategory ?: "NORMAL",
+                    myCategory = myProfile?.togetherNumberCategory ?: "FREE",
+                    myCountryIso = myProfile?.togetherCountryIso ?: "PK",
+                    myCountryDialCode = myProfile?.togetherCountryDialCode ?: "+92",
                     listings = marketplaceListings,
-                    takenNumbers = allLocalAccounts.map { it.togetherNumber }.filter { it.isNotBlank() }.toSet(),
+                    takenNumbers = allLocalAccounts.map { it.togetherQualifiedNumber }.filter { it.isNotBlank() }.toSet(),
                     pricingConfigs = pricingConfigs,
                     myOrders = myOrders,
                     onBack = { marketplaceOpen = false },
-                    onRefreshCatalog = { platformViewModel.refreshNumberCatalog() },
-                    onCheckAvailability = { raw -> platformViewModel.checkNumberAvailabilityDetailed(raw) },
-                    onClaimFreeNumber = { num -> platformViewModel.claimFreeNormalNumber(num) },
+                    onCountryChanged = { iso -> platformViewModel.ensureCountryCatalog(iso) },
+                    onRefreshCatalog = { iso -> platformViewModel.refreshNumberCatalog(iso) },
+                    onCheckAvailability = { raw, iso -> platformViewModel.checkNumberAvailabilityDetailed(raw, iso) },
+                    onClaimFreeNumber = { num, iso -> platformViewModel.claimFreeNormalNumber(num, iso) },
                     onPlaceOrder = { item -> platformViewModel.createNumberPurchaseOrder(item) }
                 )
             }
@@ -1387,10 +1685,22 @@ private fun AuthenticatedTogetherApp(
                 )
             }
 
-            // 7. QR Discovery & Identity Overlay
+            // 7. QR Discovery & Identity Overlay (Personal + Business QR, Section 40)
             if (qrScreenOpen) {
+                val activeBiz = myBusinessProfile ?: businessProfile
+                val myBizQr = if (activeBiz != null && activeBiz.companyName.isNotBlank()) {
+                    com.example.p2p.BusinessQrCard(
+                        ownerUid = activeBiz.ownerUid.ifBlank { uid },
+                        companyName = activeBiz.companyName,
+                        category = activeBiz.category,
+                        togetherNumber = activeBiz.togetherNumber.ifBlank { myProfile?.togetherNumber.orEmpty() },
+                        countryIso = activeBiz.togetherCountryIso.ifBlank { myProfile?.togetherCountryIso ?: "PK" },
+                        verifiedBadge = activeBiz.verifiedBadge
+                    )
+                } else null
                 QrDiscoveryScreen(
                     myCard = myIdentityCard,
+                    myBusinessCard = myBizQr,
                     onBack = { qrScreenOpen = false },
                     onImportPeer = { card, openChat ->
                         mainViewModel.importQrPeer(card, openChat) { thread ->
@@ -1398,6 +1708,31 @@ private fun AuthenticatedTogetherApp(
                             if (openChat) {
                                 chatViewModel.selectChat(thread)
                             }
+                        }
+                    },
+                    onOpenBusiness = { biz, openChat ->
+                        qrScreenOpen = false
+                        if (openChat) {
+                            val targetProfile = com.example.model.PublicProfile(
+                                userId = biz.ownerUid,
+                                displayName = biz.companyName,
+                                username = biz.companyName.lowercase().replace(" ", "_").take(24).ifBlank { "business" },
+                                usernameLower = biz.companyName.lowercase().replace(" ", "_").take(24).ifBlank { "business" },
+                                togetherNumber = biz.togetherNumber,
+                                togetherCountryIso = biz.countryIso
+                            )
+                            mainViewModel.addContactAndOpenChat(targetProfile) { chatId ->
+                                val thread = chatList.firstOrNull { it.id == chatId }
+                                    ?: ChatThread(
+                                        id = chatId,
+                                        chatType = "DIRECT",
+                                        title = biz.companyName,
+                                        memberUids = listOf(uid, biz.ownerUid)
+                                    )
+                                chatViewModel.selectChat(thread)
+                            }
+                        } else {
+                            currentTab = TogetherTab.WORK
                         }
                     }
                 )
@@ -1418,6 +1753,8 @@ private fun AuthenticatedTogetherApp(
                     recoveryCodes = recoveryCodes,
                     activeSessions = activeSessions,
                     loginActivity = loginActivity,
+                    contacts = contactsList,
+                    friendRequests = incomingFriendRequests + outgoingFriendRequests,
                     onBack = { activeSettingsSection = null },
                     onEditProfile = { showEditProfileDialog = true },
                     onOpenQrDiscovery = {
@@ -1438,7 +1775,13 @@ private fun AuthenticatedTogetherApp(
                             darkThemeEnabled = updated.darkThemeEnabled,
                             discoverableByPhone = updated.discoverableByPhone,
                             avatarColorHex = updated.avatarColorHex,
-                            photoUri = updated.photoUri
+                            photoUri = updated.photoUri,
+                            whoCanFriendRequest = updated.whoCanFriendRequest,
+                            whoCanViewProfile = updated.whoCanViewProfile,
+                            onlineStatusVisibility = updated.onlineStatusVisibility,
+                            whoCanCall = updated.whoCanCall,
+                            whoCanViewPosts = updated.whoCanViewPosts,
+                            whoCanDiscoverAccount = updated.whoCanDiscoverAccount
                         )
                     },
                     onUpdateSettings = { transform -> mainViewModel.updateAppSettings(transform) },

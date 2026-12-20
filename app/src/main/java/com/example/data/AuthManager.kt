@@ -377,14 +377,16 @@ class AuthRepository(
         return listing == null || listing.status == "AVAILABLE"
     }
 
-    suspend fun checkNumberAvailability(rawNumber: String): NumberAvailabilityResult? {
+    suspend fun checkNumberAvailability(rawNumber: String, countryIso: String = "PK"): NumberAvailabilityResult? {
         val dao = marketplaceDao ?: return null
-        return TogetherNumberRepository(accountDao, dao, context).checkLiveAvailability(rawNumber)
+        return TogetherNumberRepository(accountDao, dao, context).checkLiveAvailability(rawNumber, countryIso)
     }
 
-    suspend fun refreshNumberCatalog() {
+    suspend fun refreshNumberCatalog(countryIso: String = "PK") {
         val dao = marketplaceDao ?: return
-        TogetherNumberRepository(accountDao, dao, context).refreshRemoteCatalogStatuses()
+        val repo = TogetherNumberRepository(accountDao, dao, context)
+        repo.ensureCountryCatalog(countryIso)
+        repo.refreshRemoteCatalogStatuses(countryIso)
     }
 
     /**
@@ -400,7 +402,8 @@ class AuthRepository(
         selectedTogetherNumber: String,
         selectedCategory: TogetherNumberCategory,
         premiumPriceUsd: Double = 0.0,
-        bio: String = "Experiencing Together"
+        bio: String = "Experiencing Together",
+        selectedCountryIso: String = "PK"
     ): Result<LocalAccountEntity> {
         val cleanEmail = normalizeEmailInput(googleIdentity.email)
         if (!isValidEmailAddress(cleanEmail)) {
@@ -431,8 +434,11 @@ class AuthRepository(
             if (accountDao.getByUsername(cleanUser) != null) {
                 return Result.failure(IllegalStateException("Username @$cleanUser is already taken. Choose another."))
             }
-            if (accountDao.getByTogetherNumber(cleanNumber) != null) {
-                return Result.failure(IllegalStateException("Together Number $cleanNumber is already assigned. Choose another."))
+            val country = com.example.core.CountryCodes.findByIso(selectedCountryIso) ?: com.example.core.CountryCodes.defaultCountry
+            val qualifiedId = com.example.core.CountryCodes.buildRegistryKey(country.iso, cleanNumber)
+            val qualifiedDisplay = com.example.core.CountryCodes.formatQualified(country.iso, country.dialCode, cleanNumber)
+            if (accountDao.getByQualifiedTogetherNumber(qualifiedId) != null) {
+                return Result.failure(IllegalStateException("Together Number $qualifiedDisplay is already assigned. Choose another."))
             }
 
             // Use Firebase UID when available so Firestore ownership rules match 1:1.
@@ -444,20 +450,23 @@ class AuthRepository(
             val keyPair = KeystoreCryptoManager.generateEcdhKeyPair()
             val encryptedPrivateKey = KeystoreCryptoManager.sealWithKeystore(keyPair.privateKeyBase64)
             val now = System.currentTimeMillis()
-            val existingListing = marketplaceDao?.getListing(cleanNumber)
-            val targetStatus = if (selectedCategory == TogetherNumberCategory.FREE) "SOLD" else "RESERVED"
+            val resolvedCategory = TogetherNumberEngine.classify(cleanNumber, forcePremiumTier = false).category
+            val existingListing = marketplaceDao?.getListingByQualifiedId(qualifiedId)
+            val targetStatus = if (resolvedCategory == TogetherNumberCategory.FREE) "SOLD" else "RESERVED"
             if (existingListing != null) {
                 if (existingListing.status != "AVAILABLE") {
-                    return Result.failure(IllegalStateException("Together Number $cleanNumber is no longer available (${existingListing.status}). Choose another."))
+                    return Result.failure(IllegalStateException("Together Number $qualifiedDisplay is no longer available (${existingListing.status}). Choose another."))
                 }
                 val claimedRows = marketplaceDao!!.claimIfAvailable(
-                    number = cleanNumber,
+                    qualifiedId = qualifiedId,
                     newStatus = targetStatus,
                     ownerUid = uid,
+                    assignmentType = if (resolvedCategory == TogetherNumberCategory.FREE) "FREE_CLAIM" else "PURCHASE",
+                    paymentVerified = resolvedCategory == TogetherNumberCategory.FREE,
                     nowMs = now
                 )
                 if (claimedRows != 1) {
-                    return Result.failure(IllegalStateException("Together Number $cleanNumber was just claimed by another user. Choose another."))
+                    return Result.failure(IllegalStateException("Together Number $qualifiedDisplay was just claimed by another user. Choose another."))
                 }
             }
 
@@ -472,7 +481,7 @@ class AuthRepository(
                 email = cleanEmail,
                 emailLower = cleanEmail,
                 googleSub = googleIdentity.googleSub,
-                countryCode = "",
+                countryCode = country.dialCode,
                 phoneNumber = "",
                 e164Phone = "",
                 phoneHash = "",
@@ -488,7 +497,10 @@ class AuthRepository(
                 authMode = TogetherAuthMode.GOOGLE_AUTH.name,
                 activeSession = true,
                 togetherNumber = cleanNumber,
-                togetherNumberCategory = selectedCategory.name,
+                togetherNumberCategory = resolvedCategory.name,
+                togetherCountryIso = country.iso,
+                togetherCountryDialCode = country.dialCode,
+                togetherQualifiedNumber = qualifiedId,
                 isAdmin = false,
                 totpEnabled = false,
                 totpSecretEnc = "",
@@ -501,34 +513,40 @@ class AuthRepository(
             } catch (upsertError: Exception) {
                 // Roll back the reservation if persisting the account fails
                 if (existingListing != null) {
-                    marketplaceDao?.syncRemoteStatus(cleanNumber, "AVAILABLE", "", existingListing.priceUsd, System.currentTimeMillis())
+                    marketplaceDao?.syncRemoteStatus(qualifiedId, "AVAILABLE", "", existingListing.priceUsd, existingListing.pricePkr, System.currentTimeMillis())
                 }
                 throw upsertError
             }
 
             // If user selected a Paid Premium number during registration, record a PENDING_VERIFICATION
             // Play Billing order instead of faking payment approval.
-            if (selectedCategory != TogetherNumberCategory.FREE && marketplaceDao != null) {
-                val resolvedPrice = marketplaceDao.getPricing(selectedCategory.name)?.priceUsd
+            if (resolvedCategory != TogetherNumberCategory.FREE && marketplaceDao != null) {
+                val cfg = marketplaceDao.getPricing(resolvedCategory.name)
+                val resolvedPrice = cfg?.priceUsd
                     ?: premiumPriceUsd.takeIf { it > 0.0 }
-                    ?: selectedCategory.defaultPriceUsd
+                    ?: resolvedCategory.defaultPriceUsd
+                val resolvedPkr = cfg?.pricePkr?.takeIf { it > 0L } ?: resolvedCategory.defaultPricePkr
                 val order = NumberOrderEntity(
                     orderId = "ord_" + UUID.randomUUID().toString().replace("-", "").take(14),
+                    qualifiedId = qualifiedId,
                     number = cleanNumber,
-                    category = selectedCategory.name,
+                    countryIso = country.iso,
+                    countryDialCode = country.dialCode,
+                    category = resolvedCategory.name,
                     priceUsd = resolvedPrice,
+                    pricePkr = resolvedPkr,
                     buyerUid = uid,
                     buyerUsername = cleanUser,
                     status = "PENDING_VERIFICATION",
                     paymentMethod = "GOOGLE_PLAY_BILLING",
-                    verificationNote = "Selected at registration • Awaiting backend Play Billing verification",
+                    verificationNote = "Selected at registration • ${TogetherNumberEngine.formatPkr(resolvedPkr)} • Awaiting backend payment verification",
                     createdAtMs = now,
                     updatedAtMs = now
                 )
                 marketplaceDao.upsertOrder(order)
             }
 
-            createActiveSessionAndLog(account, LoginMethod.GMAIL, trusted = true, detail = "Account registered with Together Number $cleanNumber")
+            createActiveSessionAndLog(account, LoginMethod.GMAIL, trusted = true, detail = "Account registered with Together Number $qualifiedDisplay")
             Result.success(account)
         } catch (e: CancellationException) {
             throw e

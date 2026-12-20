@@ -23,6 +23,9 @@ interface AccountDao {
     @Query("SELECT * FROM local_accounts WHERE togetherNumber = :number LIMIT 1")
     suspend fun getByTogetherNumber(number: String): LocalAccountEntity?
 
+    @Query("SELECT * FROM local_accounts WHERE togetherQualifiedNumber = :qualifiedId LIMIT 1")
+    suspend fun getByQualifiedTogetherNumber(qualifiedId: String): LocalAccountEntity?
+
     @Query("SELECT * FROM local_accounts WHERE emailLower = :emailLower LIMIT 1")
     suspend fun getByEmail(emailLower: String): LocalAccountEntity?
 
@@ -75,6 +78,36 @@ interface ContactDao {
     suspend fun delete(ownerUid: String, contactUid: String)
 
     @Query("DELETE FROM contacts WHERE ownerUid = :ownerUid")
+    suspend fun deleteAllForOwner(ownerUid: String)
+}
+
+@Dao
+interface FriendRequestDao {
+    @Query("SELECT * FROM friend_requests WHERE ownerUid = :ownerUid ORDER BY updatedAtMs DESC")
+    fun observeAll(ownerUid: String): Flow<List<FriendRequestEntity>>
+
+    @Query("SELECT * FROM friend_requests WHERE ownerUid = :ownerUid AND direction = 'INCOMING' AND status = 'PENDING' ORDER BY updatedAtMs DESC")
+    fun observePendingIncoming(ownerUid: String): Flow<List<FriendRequestEntity>>
+
+    @Query("SELECT * FROM friend_requests WHERE ownerUid = :ownerUid AND direction = 'OUTGOING' AND status = 'PENDING' ORDER BY updatedAtMs DESC")
+    fun observePendingOutgoing(ownerUid: String): Flow<List<FriendRequestEntity>>
+
+    @Query("SELECT * FROM friend_requests WHERE requestId = :requestId LIMIT 1")
+    suspend fun getById(requestId: String): FriendRequestEntity?
+
+    @Query("SELECT * FROM friend_requests WHERE ownerUid = :ownerUid AND ((senderUid = :a AND receiverUid = :b) OR (senderUid = :b AND receiverUid = :a)) LIMIT 1")
+    suspend fun findBetweenUsers(ownerUid: String, a: String, b: String): FriendRequestEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(req: FriendRequestEntity)
+
+    @Query("UPDATE friend_requests SET status = :status, updatedAtMs = :now WHERE requestId = :requestId")
+    suspend fun updateStatus(requestId: String, status: String, now: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM friend_requests WHERE requestId = :requestId")
+    suspend fun deleteById(requestId: String)
+
+    @Query("DELETE FROM friend_requests WHERE ownerUid = :ownerUid")
     suspend fun deleteAllForOwner(ownerUid: String)
 }
 
@@ -219,31 +252,45 @@ interface NumberMarketplaceDao {
     @Query("SELECT * FROM number_marketplace")
     suspend fun getAllListingsSnapshot(): List<NumberMarketplaceEntity>
 
+    @Query("SELECT * FROM number_marketplace WHERE qualifiedId = :qualifiedId LIMIT 1")
+    suspend fun getListingByQualifiedId(qualifiedId: String): NumberMarketplaceEntity?
+
     @Query("SELECT * FROM number_marketplace WHERE number = :number LIMIT 1")
     suspend fun getListing(number: String): NumberMarketplaceEntity?
 
+    @Query("SELECT * FROM number_marketplace WHERE countryIso = :countryIso ORDER BY priceUsd DESC, number ASC")
+    suspend fun getListingsByCountry(countryIso: String): List<NumberMarketplaceEntity>
+
     @Query("""
         UPDATE number_marketplace
-        SET status = :newStatus, ownerUid = :ownerUid, updatedAtMs = :nowMs
-        WHERE number = :number AND status = 'AVAILABLE'
+        SET status = :newStatus,
+            ownerUid = :ownerUid,
+            assignmentType = :assignmentType,
+            paymentVerified = :paymentVerified,
+            assignedAtMs = CASE WHEN :newStatus = 'SOLD' THEN :nowMs ELSE assignedAtMs END,
+            updatedAtMs = :nowMs
+        WHERE qualifiedId = :qualifiedId AND status = 'AVAILABLE'
     """)
     suspend fun claimIfAvailable(
-        number: String,
+        qualifiedId: String,
         newStatus: String,
         ownerUid: String,
+        assignmentType: String = "",
+        paymentVerified: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
     ): Int
 
     @Query("""
         UPDATE number_marketplace
-        SET status = :status, ownerUid = :ownerUid, priceUsd = :priceUsd, updatedAtMs = :nowMs
-        WHERE number = :number
+        SET status = :status, ownerUid = :ownerUid, priceUsd = :priceUsd, pricePkr = :pricePkr, updatedAtMs = :nowMs
+        WHERE qualifiedId = :qualifiedId
     """)
     suspend fun syncRemoteStatus(
-        number: String,
+        qualifiedId: String,
         status: String,
         ownerUid: String,
         priceUsd: Double,
+        pricePkr: Long = 0L,
         nowMs: Long = System.currentTimeMillis()
     ): Int
 
@@ -252,6 +299,9 @@ interface NumberMarketplaceDao {
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertAllIgnore(items: List<NumberMarketplaceEntity>)
+
+    @Query("DELETE FROM number_marketplace WHERE qualifiedId = :qualifiedId")
+    suspend fun deleteByQualifiedId(qualifiedId: String)
 
     @Query("DELETE FROM number_marketplace WHERE number = :number")
     suspend fun deleteByNumber(number: String)
@@ -276,6 +326,12 @@ interface NumberMarketplaceDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPricing(config: PricingConfigEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertOwnershipHistory(event: NumberOwnershipHistoryEntity)
+
+    @Query("SELECT * FROM number_ownership_history WHERE qualifiedId = :qualifiedId ORDER BY createdAtMs DESC LIMIT 50")
+    fun observeOwnershipHistory(qualifiedId: String): Flow<List<NumberOwnershipHistoryEntity>>
 }
 
 @Dao
@@ -324,6 +380,78 @@ interface WorkDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertVersion(version: DocVersionEntity)
+
+    @Query("SELECT * FROM business_profiles WHERE publicVisible = 1 ORDER BY updatedAtMs DESC")
+    fun observePublicBusinessProfiles(): Flow<List<BusinessProfileEntity>>
+
+    @Query("SELECT * FROM business_profiles WHERE ownerUid = :ownerUid LIMIT 1")
+    suspend fun getBusinessProfile(ownerUid: String): BusinessProfileEntity?
+}
+
+@Dao
+interface BusinessCatalogDao {
+    @Query("SELECT * FROM business_products WHERE businessOwnerUid = :ownerUid ORDER BY sortOrder ASC, updatedAtMs DESC")
+    fun observeOwnerProducts(ownerUid: String): Flow<List<BusinessProductEntity>>
+
+    @Query("SELECT * FROM business_products WHERE published = 1 ORDER BY sortOrder ASC, updatedAtMs DESC")
+    fun observePublishedProducts(): Flow<List<BusinessProductEntity>>
+
+    @Query("SELECT * FROM business_products WHERE productId = :productId LIMIT 1")
+    suspend fun getProduct(productId: String): BusinessProductEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertProduct(product: BusinessProductEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertProducts(products: List<BusinessProductEntity>)
+
+    @Query("DELETE FROM business_products WHERE productId = :productId")
+    suspend fun deleteProduct(productId: String)
+
+    @Query("UPDATE business_products SET published = :published, updatedAtMs = :now WHERE productId = :productId")
+    suspend fun setPublished(productId: String, published: Boolean, now: Long = System.currentTimeMillis())
+
+    @Query("UPDATE business_products SET sortOrder = :sortOrder, updatedAtMs = :now WHERE productId = :productId")
+    suspend fun updateSortOrder(productId: String, sortOrder: Int, now: Long = System.currentTimeMillis())
+
+    @Query("UPDATE business_products SET inquiryCount = inquiryCount + 1, updatedAtMs = :now WHERE productId = :productId")
+    suspend fun incrementInquiryCount(productId: String, now: Long = System.currentTimeMillis())
+}
+
+@Dao
+interface SocialPostDao {
+    @Query("SELECT * FROM social_posts ORDER BY createdAtMs DESC")
+    fun observeAllPosts(): Flow<List<SocialPostEntity>>
+
+    @Query("SELECT * FROM social_posts WHERE authorUid = :authorUid ORDER BY createdAtMs DESC")
+    fun observePostsByAuthor(authorUid: String): Flow<List<SocialPostEntity>>
+
+    @Query("SELECT * FROM social_posts WHERE postType = 'SHORT' OR postType = 'VIDEO' ORDER BY createdAtMs DESC")
+    fun observeVideoPosts(): Flow<List<SocialPostEntity>>
+
+    @Query("SELECT * FROM social_posts WHERE postId = :postId LIMIT 1")
+    suspend fun getPost(postId: String): SocialPostEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPost(post: SocialPostEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPosts(posts: List<SocialPostEntity>)
+
+    @Query("DELETE FROM social_posts WHERE postId = :postId")
+    suspend fun deletePost(postId: String)
+
+    @Query("SELECT * FROM social_comments WHERE postId = :postId ORDER BY createdAtMs ASC")
+    fun observeComments(postId: String): Flow<List<SocialCommentEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertComment(comment: SocialCommentEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertComments(comments: List<SocialCommentEntity>)
+
+    @Query("DELETE FROM social_comments WHERE commentId = :commentId")
+    suspend fun deleteComment(commentId: String)
 }
 
 @Dao

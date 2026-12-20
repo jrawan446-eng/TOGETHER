@@ -12,6 +12,7 @@ import com.example.data.local.CallLogEntity
 import com.example.data.local.ChatThreadEntity
 import com.example.data.local.ContactEntity
 import com.example.data.local.ExperienceRoomEntity
+import com.example.data.local.FriendRequestEntity
 import com.example.data.local.LocalAccountEntity
 import com.example.data.local.StatusEntity
 import com.example.data.local.UsageMetricEntity
@@ -110,6 +111,14 @@ class MainViewModel(
                 UiState.Success(list.map { it.toContactEntry() })
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
+
+    val incomingFriendRequests: StateFlow<List<FriendRequestEntity>> =
+        engine.friendsAndPrivacyRepository.observeIncomingPending(currentUserId)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val outgoingFriendRequests: StateFlow<List<FriendRequestEntity>> =
+        engine.friendsAndPrivacyRepository.observeOutgoingPending(currentUserId)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
     val directoryUsers: StateFlow<UiState<List<PublicProfile>>> =
         combine(
@@ -224,6 +233,12 @@ class MainViewModel(
         discoverableByPhone: Boolean,
         avatarColorHex: String,
         photoUri: String?,
+        whoCanFriendRequest: String? = null,
+        whoCanViewProfile: String? = null,
+        onlineStatusVisibility: String? = null,
+        whoCanCall: String? = null,
+        whoCanViewPosts: String? = null,
+        whoCanDiscoverAccount: String? = null,
         onSuccess: () -> Unit = {}
     ) {
         viewModelScope.launch {
@@ -243,6 +258,12 @@ class MainViewModel(
                 bio = statusText.trim().take(140),
                 lastSeenVisibility = lastSeenVisibility,
                 whoCanMessage = whoCanMessage,
+                whoCanFriendRequest = whoCanFriendRequest ?: existing.whoCanFriendRequest,
+                whoCanViewProfile = whoCanViewProfile ?: existing.whoCanViewProfile,
+                onlineStatusVisibility = onlineStatusVisibility ?: existing.onlineStatusVisibility,
+                whoCanCall = whoCanCall ?: existing.whoCanCall,
+                whoCanViewPosts = whoCanViewPosts ?: existing.whoCanViewPosts,
+                whoCanDiscoverAccount = whoCanDiscoverAccount ?: existing.whoCanDiscoverAccount,
                 readReceiptsEnabled = readReceiptsEnabled,
                 darkThemeEnabled = darkThemeEnabled,
                 discoverableByPhone = discoverableByPhone,
@@ -251,8 +272,9 @@ class MainViewModel(
                 updatedAtMs = System.currentTimeMillis()
             )
             engine.accountDao.upsert(updated)
+            engine.friendsAndPrivacyRepository.syncPrivacySettingsToBackend(updated)
             engine.startForUser(currentUserId)
-            _bannerMessage.value = "Profile saved locally & updated for P2P discovery"
+            _bannerMessage.value = "Profile & privacy settings saved and synced"
             onSuccess()
         }
     }
@@ -340,22 +362,52 @@ class MainViewModel(
         }
     }
 
+    fun sendFriendRequest(profile: PublicProfile) {
+        viewModelScope.launch {
+            val res = engine.friendsAndPrivacyRepository.sendFriendRequest(currentUserId, profile)
+            _bannerMessage.value = res.fold(
+                onSuccess = { "Friend request sent to ${profile.displayName}!" },
+                onFailure = { it.localizedMessage ?: "Could not send friend request." }
+            )
+        }
+    }
+
+    fun acceptFriendRequest(request: FriendRequestEntity) {
+        viewModelScope.launch {
+            val res = engine.friendsAndPrivacyRepository.acceptFriendRequest(currentUserId, request)
+            _bannerMessage.value = res.fold(
+                onSuccess = { "${request.senderName} is now your friend!" },
+                onFailure = { it.localizedMessage ?: "Could not accept friend request." }
+            )
+        }
+    }
+
+    fun respondFriendRequest(request: FriendRequestEntity, newStatus: String) {
+        viewModelScope.launch {
+            engine.friendsAndPrivacyRepository.respondToFriendRequest(currentUserId, request, newStatus)
+            _bannerMessage.value = when (newStatus) {
+                "REJECTED" -> "Friend request declined"
+                "IGNORED" -> "Friend request ignored"
+                "BLOCKED" -> "User blocked"
+                "CANCELLED" -> "Friend request cancelled"
+                else -> "Request updated"
+            }
+        }
+    }
+
+    fun removeFriend(friendUid: String, displayName: String) {
+        viewModelScope.launch {
+            engine.friendsAndPrivacyRepository.removeFriend(currentUserId, friendUid)
+            _bannerMessage.value = "Removed $displayName from friends"
+        }
+    }
+
     fun toggleBlockUser(targetUid: String) {
         viewModelScope.launch {
             val curAccount = engine.accountDao.getAccount(currentUserId) ?: return@launch
-            val blocked = curAccount.blockedUidsCsv.fromCsv().toMutableList()
-            val nowBlocked = if (targetUid in blocked) {
-                blocked.remove(targetUid)
-                false
-            } else {
-                blocked.add(targetUid)
-                true
-            }
-            engine.accountDao.upsert(curAccount.copy(blockedUidsCsv = blocked.toCsv()))
-            engine.contactDao.getContact(currentUserId, targetUid)?.let { c ->
-                engine.contactDao.upsert(c.copy(blocked = nowBlocked))
-            }
-            _bannerMessage.value = if (nowBlocked) "User blocked" else "User unblocked"
+            val nowBlocked = targetUid !in curAccount.blockedUidsCsv.fromCsv()
+            engine.friendsAndPrivacyRepository.setBlockedState(currentUserId, targetUid, nowBlocked)
+            _bannerMessage.value = if (nowBlocked) "User blocked & synced" else "User unblocked & synced"
         }
     }
 
@@ -502,6 +554,8 @@ class MainViewModel(
         watchMode: String,
         privacy: String,
         memberUids: List<String>,
+        conversationId: String = "",
+        mediaUrl: String = "",
         onOpened: (String) -> Unit
     ) {
         viewModelScope.launch {
@@ -512,21 +566,42 @@ class MainViewModel(
                 roomType = "WATCH",
                 title = title,
                 hostUid = currentUserId,
-                memberUidsCsv = (listOf(currentUserId) + memberUids).toCsv(),
+                memberUidsCsv = (listOf(currentUserId) + memberUids).distinct().toCsv(),
                 inviteCode = (100000..999999).random().toString(),
                 privacy = privacy,
                 watchMode = watchMode,
                 videoTitle = videoTitle,
-                youtubeVideoId = youtubeVideoId
+                youtubeVideoId = youtubeVideoId,
+                conversationId = conversationId,
+                mediaUrl = mediaUrl,
+                sessionActive = true
             )
             engine.syncExperienceRoom(room)
             _activeWatchRoomId.value = id
+            engine.startWatchRoomListener(id)
             onOpened(id)
         }
     }
 
     fun openWatchRoom(roomId: String?) {
         _activeWatchRoomId.value = roomId
+        engine.startWatchRoomListener(roomId)
+    }
+
+    fun endWatchRoom(room: WatchRoom) {
+        viewModelScope.launch {
+            val existing = engine.experienceRoomDao.getRoom(currentUserId, room.id) ?: return@launch
+            engine.syncExperienceRoom(
+                existing.copy(
+                    playbackState = "PAUSED",
+                    sessionActive = false,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            )
+            _activeWatchRoomId.value = null
+            engine.startWatchRoomListener(null)
+            _bannerMessage.value = "Watch session ended"
+        }
     }
 
     fun syncWatchPlayback(
@@ -784,6 +859,7 @@ class MainViewModel(
         visibility: String,
         allowedUids: List<String> = emptyList(),
         excludedUids: List<String> = emptyList(),
+        idempotencyKey: String = "",
         onError: (String) -> Unit = {},
         onSuccess: () -> Unit = {}
     ) {
@@ -793,8 +869,10 @@ class MainViewModel(
             try {
                 val acc = myAccount.value ?: throw IllegalStateException("Profile not loaded yet. Please retry.")
                 val contactsList = engine.contactDao.getContacts(currentUserId).filter { !it.blocked }
+                val stableId = idempotencyKey.trim().takeIf { it.isNotBlank() }
+                    ?: "st_${UUID.randomUUID().toString().replace("-", "").take(14)}"
                 val entity = StatusEntity(
-                    id = "st_${UUID.randomUUID().toString().take(12)}",
+                    id = stableId,
                     ownerUid = currentUserId,
                     authorUid = currentUserId,
                     authorName = acc.displayName,
@@ -894,6 +972,12 @@ fun LocalAccountEntity.toUserPrivate(): UserPrivate = UserPrivate(
     statusText = bio,
     lastSeenVisibility = lastSeenVisibility,
     whoCanMessage = whoCanMessage,
+    whoCanFriendRequest = whoCanFriendRequest,
+    whoCanViewProfile = whoCanViewProfile,
+    onlineStatusVisibility = onlineStatusVisibility,
+    whoCanCall = whoCanCall,
+    whoCanViewPosts = whoCanViewPosts,
+    whoCanDiscoverAccount = whoCanDiscoverAccount,
     readReceiptsEnabled = readReceiptsEnabled,
     darkThemeEnabled = darkThemeEnabled,
     discoverableByPhone = false,
@@ -905,6 +989,9 @@ fun LocalAccountEntity.toUserPrivate(): UserPrivate = UserPrivate(
     statusAllowedUids = statusAllowedUidsCsv.fromCsv(),
     togetherNumber = togetherNumber,
     togetherNumberCategory = togetherNumberCategory,
+    togetherCountryIso = togetherCountryIso,
+    togetherCountryDialCode = togetherCountryDialCode,
+    togetherQualifiedNumber = togetherQualifiedNumber,
     isAdmin = isAdmin,
     twoFactorEnabled = totpEnabled,
     createdAt = Timestamp(Date(createdAtMs)),
@@ -920,6 +1007,11 @@ fun ContactEntity.toContactEntry(): ContactEntry = ContactEntry(
     phoneLabel = phoneMasked,
     avatarColorHex = avatarColorHex,
     favorite = favorite,
+    togetherNumber = togetherNumber,
+    togetherCountryIso = togetherCountryIso,
+    togetherCountryDialCode = togetherCountryDialCode,
+    togetherQualifiedNumber = togetherQualifiedNumber,
+    friendshipStatus = friendshipStatus,
     updatedAt = Timestamp(Date(updatedAtMs))
 )
 

@@ -24,8 +24,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Devices
-import androidx.compose.material.icons.filled.PlayCircle
-import androidx.compose.material.icons.filled.Workspaces
+import androidx.compose.material.icons.filled.DonutLarge
+import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -53,11 +53,11 @@ enum class TogetherTab(
     val icon: ImageVector,
     val tag: String
 ) {
-    CHAT(R.string.nav_chat, Icons.Default.ChatBubble, "nav_chat"),
     CALLS(R.string.nav_calls, Icons.Default.Call, "nav_calls"),
+    CHAT(R.string.nav_chat, Icons.Default.ChatBubble, "nav_chat"),
     TOGETHER(R.string.nav_together, Icons.Default.Devices, "nav_together"),
-    WORK(R.string.nav_work, Icons.Default.Workspaces, "nav_work"),
-    STREAM(R.string.nav_stream, Icons.Default.PlayCircle, "nav_stream")
+    STATUS(R.string.nav_status, Icons.Default.DonutLarge, "nav_status"),
+    WORK(R.string.nav_work, Icons.Default.Storefront, "nav_work")
 }
 
 @Composable
@@ -76,9 +76,9 @@ fun TogetherBottomBar(
         Surface(
             shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
             color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
-            tonalElevation = 6.dp,
-            shadowElevation = 12.dp,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.16f)),
+            tonalElevation = 3.dp,
+            shadowElevation = 6.dp,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.22f)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
@@ -90,11 +90,11 @@ fun TogetherBottomBar(
                     .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Left Group: Chat + Call
+                // Left Group: Call + Chat (AI stays integrated inside Chat)
                 Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.36f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.12f)),
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.34f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.14f)),
                     modifier = Modifier
                         .weight(1f)
                         .height(54.dp)
@@ -106,15 +106,15 @@ fun TogetherBottomBar(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         SideNavItem(
-                            tab = TogetherTab.CHAT,
-                            selected = currentTab == TogetherTab.CHAT,
-                            onClick = { onSelectTab(TogetherTab.CHAT) },
-                            modifier = Modifier.weight(1f)
-                        )
-                        SideNavItem(
                             tab = TogetherTab.CALLS,
                             selected = currentTab == TogetherTab.CALLS,
                             onClick = { onSelectTab(TogetherTab.CALLS) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        SideNavItem(
+                            tab = TogetherTab.CHAT,
+                            selected = currentTab == TogetherTab.CHAT,
+                            onClick = { onSelectTab(TogetherTab.CHAT) },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -123,11 +123,11 @@ fun TogetherBottomBar(
                 // Clear spacing around the central elevated Together button
                 Spacer(modifier = Modifier.width(88.dp))
 
-                // Right Group: Together Work + Together Stream
+                // Right Group: Status + Business (Work/Catalog/Storefront/Docs)
                 Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.36f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.12f)),
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.34f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.14f)),
                     modifier = Modifier
                         .weight(1f)
                         .height(54.dp)
@@ -139,15 +139,15 @@ fun TogetherBottomBar(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         SideNavItem(
-                            tab = TogetherTab.WORK,
-                            selected = currentTab == TogetherTab.WORK,
-                            onClick = { onSelectTab(TogetherTab.WORK) },
+                            tab = TogetherTab.STATUS,
+                            selected = currentTab == TogetherTab.STATUS,
+                            onClick = { onSelectTab(TogetherTab.STATUS) },
                             modifier = Modifier.weight(1f)
                         )
                         SideNavItem(
-                            tab = TogetherTab.STREAM,
-                            selected = currentTab == TogetherTab.STREAM,
-                            onClick = { onSelectTab(TogetherTab.STREAM) },
+                            tab = TogetherTab.WORK,
+                            selected = currentTab == TogetherTab.WORK,
+                            onClick = { onSelectTab(TogetherTab.WORK) },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -155,7 +155,7 @@ fun TogetherBottomBar(
             }
         }
 
-        // Elevated Circular Floating Center Button: Together
+        // Elevated Circular Floating Center Button: Together (refined calm elevation)
         val togetherSelected = currentTab == TogetherTab.TOGETHER
         val togetherLabel = stringResource(TogetherTab.TOGETHER.labelRes)
         Column(
@@ -166,10 +166,10 @@ fun TogetherBottomBar(
                 modifier = Modifier
                     .size(64.dp)
                     .shadow(
-                        elevation = 14.dp,
+                        elevation = 6.dp,
                         shape = CircleShape,
-                        spotColor = AquaTeal,
-                        ambientColor = ElectricIndigo
+                        spotColor = Color.Black.copy(alpha = 0.28f),
+                        ambientColor = Color.Black.copy(alpha = 0.16f)
                     )
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.background)
@@ -182,9 +182,9 @@ fun TogetherBottomBar(
                         .background(
                             Brush.linearGradient(
                                 colors = if (togetherSelected) {
-                                    listOf(AquaTeal, ElectricIndigo)
+                                    listOf(MaterialTheme.colorScheme.secondary, MaterialTheme.colorScheme.primary)
                                 } else {
-                                    listOf(ElectricIndigo, AquaTeal)
+                                    listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.secondary)
                                 }
                             )
                         )
@@ -192,7 +192,7 @@ fun TogetherBottomBar(
                             if (togetherSelected) {
                                 Modifier.border(2.dp, Color.White.copy(alpha = 0.9f), CircleShape)
                             } else {
-                                Modifier.border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                                Modifier.border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
                             }
                         )
                         .clickable { onSelectTab(TogetherTab.TOGETHER) }
@@ -213,7 +213,7 @@ fun TogetherBottomBar(
                 fontSize = 11.sp,
                 lineHeight = 13.sp,
                 fontWeight = if (togetherSelected) FontWeight.Bold else FontWeight.SemiBold,
-                color = if (togetherSelected) AquaTeal else MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (togetherSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis
@@ -230,6 +230,7 @@ private fun SideNavItem(
     modifier: Modifier = Modifier
 ) {
     val label = stringResource(tab.labelRes)
+    val accent = MaterialTheme.colorScheme.primary
     Column(
         modifier = modifier
             .height(50.dp)
@@ -243,14 +244,14 @@ private fun SideNavItem(
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(12.dp))
-                .background(if (selected) AquaTeal.copy(alpha = 0.2f) else Color.Transparent)
+                .background(if (selected) accent.copy(alpha = 0.14f) else Color.Transparent)
                 .padding(horizontal = 10.dp, vertical = 3.dp),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = tab.icon,
                 contentDescription = label,
-                tint = if (selected) AquaTeal else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(20.dp)
             )
         }
@@ -260,7 +261,7 @@ private fun SideNavItem(
             fontSize = 11.sp,
             lineHeight = 13.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) AquaTeal else MaterialTheme.colorScheme.onSurfaceVariant,
+            color = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis

@@ -170,6 +170,25 @@ class AudioCallHardwareManager(context: Context) {
         }
     }
 
+    fun hasBluetoothDeviceAvailable(): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audioManager.availableCommunicationDevices.any {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.isBluetoothScoAvailableOffCall ||
+                    audioManager.isBluetoothA2dpOn ||
+                    audioManager.isBluetoothScoOn
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun requestCallAudioFocus() {
         if (hasCallAudioFocus) return
         try {

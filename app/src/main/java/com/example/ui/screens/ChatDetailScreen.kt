@@ -23,19 +23,23 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -43,6 +47,11 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Done
+import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -86,9 +95,12 @@ import androidx.compose.material3.TextButton
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -99,7 +111,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import kotlinx.coroutines.launch
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -111,6 +125,7 @@ import com.example.model.ChatMessage
 import com.example.model.ChatThread
 import com.example.model.ContactEntry
 import com.example.screenshare.AudioCallHardwareManager
+import com.example.ui.components.ChatDoodleBackground
 import com.example.ui.components.PresenceAvatar
 import com.example.ui.components.SafetyFingerprintDialog
 import com.example.ui.theme.AmberGold
@@ -159,7 +174,10 @@ fun ChatDetailScreen(
     onStartDualScreen: () -> Unit,
     onLaunchWatchRoom: () -> Unit,
     onLaunchWorkspace: () -> Unit,
-    onLaunchSharedAi: (String) -> Unit
+    onLaunchSharedAi: (String) -> Unit,
+    wallpaperPreset: String = "OBSIDIAN",
+    myProducts: List<com.example.data.local.BusinessProductEntity> = emptyList(),
+    onOpenProductId: (String) -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
 
@@ -174,6 +192,7 @@ fun ChatDetailScreen(
     var showSafetyDialog by remember { mutableStateOf(false) }
     var showDisappearingDialog by remember { mutableStateOf(false) }
     var showContactShareDialog by remember { mutableStateOf(false) }
+    var showProductShareDialog by remember { mutableStateOf(false) }
     var forwardCandidate by remember { mutableStateOf<DecryptedChatMessage?>(null) }
     val voiceRecState by hardwareManager.voiceRecordingState.collectAsStateWithLifecycle()
     val voicePlayState by hardwareManager.voicePlaybackState.collectAsStateWithLifecycle()
@@ -394,13 +413,68 @@ fun ChatDetailScreen(
         )
     }
 
+    val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val isImeOpen = imeBottomPx > 0
+    var lastSeenMessageCount by remember(chat.id) { mutableIntStateOf(0) }
+    var unreadBelowCount by remember(chat.id) { mutableIntStateOf(0) }
+
+    val currentMessages = (messagesState as? UiState.Success)?.data.orEmpty()
+    val isNearBottom by remember {
+        derivedStateOf {
+            val layoutInfo = listState.layoutInfo
+            val total = layoutInfo.totalItemsCount
+            if (total == 0) true
+            else {
+                val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                lastVisible >= total - 2
+            }
+        }
+    }
+
+    LaunchedEffect(currentMessages.size) {
+        val count = currentMessages.size
+        if (count == 0) {
+            lastSeenMessageCount = 0
+            unreadBelowCount = 0
+            return@LaunchedEffect
+        }
+        val lastMsg = currentMessages.last()
+        val isMineLast = lastMsg.raw.senderId == currentUserId
+        if (lastSeenMessageCount == 0) {
+            listState.scrollToItem(count - 1)
+            unreadBelowCount = 0
+        } else if (count > lastSeenMessageCount) {
+            if (isMineLast || isNearBottom) {
+                listState.animateScrollToItem(count - 1)
+                unreadBelowCount = 0
+            } else {
+                unreadBelowCount += (count - lastSeenMessageCount)
+            }
+        }
+        lastSeenMessageCount = count
+    }
+
+    LaunchedEffect(isNearBottom) {
+        if (isNearBottom) unreadBelowCount = 0
+    }
+
+    // Keep the newest message visible directly above the input bar when the keyboard opens
+    // (only when the user was already near the bottom — never yank users reading older history).
+    LaunchedEffect(isImeOpen) {
+        if (isImeOpen && isNearBottom && currentMessages.isNotEmpty()) {
+            listState.animateScrollToItem(currentMessages.size - 1)
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding()
+            .windowInsetsPadding(WindowInsets.statusBars)
+            .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
     ) {
         Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
             Column {
@@ -519,6 +593,7 @@ fun ChatDetailScreen(
         }
 
         Box(modifier = Modifier.weight(1f)) {
+            ChatDoodleBackground(wallpaperPreset = wallpaperPreset)
             when (messagesState) {
                 UiState.Loading -> {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -541,17 +616,26 @@ fun ChatDetailScreen(
 
                     if (itemsToShow.isEmpty()) {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text(
-                                text = "Send an encrypted P2P message or ask TOGETHER AI below.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                            ) {
+                                Text(
+                                    text = "Send an encrypted message or start a Watch Party above.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                                )
+                            }
                         }
                     } else {
                         LazyColumn(
-                            contentPadding = PaddingValues(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxSize()
+                            state = listState,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("chat_messages_list")
                         ) {
                             items(itemsToShow, key = { it.raw.id }) { msg ->
                                 MessageBubbleItem(
@@ -583,6 +667,51 @@ fun ChatDetailScreen(
                                     onReact = { emoji -> onReactMessage(msg.raw, emoji) },
                                     onForward = { forwardCandidate = msg }
                                 )
+                            }
+                        }
+
+                        // Floating "Jump to Latest / X new messages" indicator when scrolled up
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = !isNearBottom && itemsToShow.isNotEmpty(),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 14.dp, bottom = 12.dp)
+                        ) {
+                            Surface(
+                                onClick = {
+                                    unreadBelowCount = 0
+                                    coroutineScope.launch {
+                                        listState.animateScrollToItem(itemsToShow.lastIndex)
+                                    }
+                                },
+                                shape = RoundedCornerShape(24.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                shadowElevation = 4.dp,
+                                modifier = Modifier.testTag("chat_scroll_to_bottom_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (unreadBelowCount > 0) {
+                                        Surface(shape = CircleShape, color = AquaTeal) {
+                                            Text(
+                                                text = "$unreadBelowCount",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color.Black,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Default.KeyboardArrowDown,
+                                        contentDescription = "Jump to latest message",
+                                        tint = AquaTeal,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -671,8 +800,49 @@ fun ChatDetailScreen(
                     AttachOption(Icons.Default.Person, "Contact") {
                         showContactShareDialog = true
                     }
+                    if (myProducts.isNotEmpty()) {
+                        AttachOption(Icons.Default.Devices, "Product") {
+                            showProductShareDialog = true
+                        }
+                    }
                 }
             }
+        }
+
+        if (showProductShareDialog) {
+            AlertDialog(
+                onDismissRequest = { showProductShareDialog = false },
+                title = { Text("Share Catalog Product") },
+                text = {
+                    LazyColumn(modifier = Modifier.height(220.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(myProducts, key = { it.productId }) { p ->
+                            Surface(
+                                onClick = {
+                                    val payloadJson = com.example.data.ProductChatPayload.fromProduct(p, "Shared from catalog").toJson()
+                                    onSendMessage("PRODUCT", payloadJson, p.name, p.productId)
+                                    showProductShareDialog = false
+                                    showAttachBar = false
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text(p.name, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        com.example.data.CatalogJsonCodec.formatPrice(p.price, p.currency) + " • " + p.stockStatus,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = EmeraldLive
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showProductShareDialog = false }) { Text("Close") }
+                }
+            )
         }
 
         // Dual Send Composer + Live Voice Recorder Bar
@@ -1173,6 +1343,76 @@ private fun MessageBubbleItem(
                                 )
                             }
                         }
+                    } else if (message.raw.messageType == "PRODUCT" && !message.raw.deleted) {
+                        val payload = remember(message.displayBody) {
+                            com.example.data.ProductChatPayload.fromJson(message.displayBody)
+                        }
+                        if (payload != null) {
+                            val bmp = remember(payload.thumbnailBase64) {
+                                decodeBase64Bitmap(payload.thumbnailBase64)
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color.Black.copy(alpha = 0.25f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (bmp != null) {
+                                        Image(
+                                            bitmap = bmp.asImageBitmap(),
+                                            contentDescription = payload.name,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(120.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                        )
+                                    }
+                                    Text(
+                                        text = payload.businessName.ifBlank { "Business Catalog" },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = AquaTeal,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = payload.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = com.example.data.CatalogJsonCodec.formatPrice(payload.price, payload.currency),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = EmeraldLive,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = payload.stockStatus.replace("_", " "),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (payload.stockStatus == "OUT_OF_STOCK") CoralRose else AmberGold
+                                        )
+                                    }
+                                    if (payload.note.isNotBlank()) {
+                                        Text(
+                                            text = payload.note,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color.White.copy(alpha = 0.9f)
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            Text(
+                                text = message.raw.mediaName.ifBlank { message.displayBody },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (isMine) Color.White else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     } else {
                         Text(
                             text = message.displayBody,
@@ -1231,10 +1471,25 @@ private fun MessageBubbleItem(
                             else -> if (isMine || message.isAiGenerated) Color.White.copy(alpha = 0.78f) else MaterialTheme.colorScheme.onSurfaceVariant
                         }
                         Text(
-                            text = "$timeText • ${message.raw.deliveryStatus.lowercase()}",
+                            text = timeText,
                             style = MaterialTheme.typography.labelSmall,
-                            color = statusColor
+                            color = if (isMine || message.isAiGenerated) Color.White.copy(alpha = 0.78f) else MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (isMine) {
+                            val tickIcon = when (message.raw.deliveryStatus) {
+                                "READ" -> Icons.Default.DoneAll
+                                "DELIVERED" -> Icons.Default.DoneAll
+                                "SENT" -> Icons.Default.Done
+                                "FAILED" -> Icons.Default.ErrorOutline
+                                else -> Icons.Default.Schedule
+                            }
+                            Icon(
+                                imageVector = tickIcon,
+                                contentDescription = "Delivery status: ${message.raw.deliveryStatus}",
+                                tint = statusColor,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
                         if (isMine && (message.raw.deliveryStatus == "FAILED" || message.raw.deliveryStatus == "PENDING")) {
                             IconButton(
                                 onClick = onRetry,

@@ -45,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.core.CountryCodes
 import com.example.core.NumberPriceRange
 import com.example.core.NumberSortOption
 import com.example.core.NumberTierFilter
@@ -54,6 +55,7 @@ import com.example.data.NumberAvailabilityResult
 import com.example.data.local.NumberMarketplaceEntity
 import com.example.data.local.NumberOrderEntity
 import com.example.data.local.PricingConfigEntity
+import com.example.ui.components.CountrySelectorField
 import com.example.ui.components.GlassCard
 import com.example.ui.components.LiveAvailabilityBanner
 import com.example.ui.components.TogetherNumberFilterControls
@@ -71,38 +73,44 @@ import kotlinx.coroutines.launch
 fun TogetherNumberMarketplaceScreen(
     myTogetherNumber: String,
     myCategory: String,
+    myCountryIso: String = "PK",
+    myCountryDialCode: String = "+92",
     listings: List<NumberMarketplaceEntity>,
     takenNumbers: Set<String> = emptySet(),
     pricingConfigs: List<PricingConfigEntity>,
     myOrders: List<NumberOrderEntity>,
     onBack: () -> Unit,
-    onRefreshCatalog: () -> Unit = {},
-    onCheckAvailability: suspend (String) -> NumberAvailabilityResult,
-    onClaimFreeNumber: (String) -> Unit = {},
+    onCountryChanged: (String) -> Unit = {},
+    onRefreshCatalog: (String) -> Unit = {},
+    onCheckAvailability: suspend (String, String) -> NumberAvailabilityResult,
+    onClaimFreeNumber: (String, String) -> Unit = { _, _ -> },
     onPlaceOrder: (NumberMarketplaceEntity) -> Unit
 ) {
     BackHandler(onBack = onBack)
 
     val scope = rememberCoroutineScope()
+    var selectedCountry by remember(myCountryIso) {
+        mutableStateOf(CountryCodes.findByIsoOrDial(myCountryIso, myCountryDialCode))
+    }
     var selectedTier by remember { mutableStateOf(NumberTierFilter.PAID) }
     var selectedCategory by remember { mutableStateOf("ALL") }
     var selectedPriceRange by remember { mutableStateOf(NumberPriceRange.ANY) }
     var selectedSort by remember { mutableStateOf(NumberSortOption.PRICE_ASC) }
     var searchInput by remember { mutableStateOf("") }
     var availabilityResult by remember { mutableStateOf<NumberAvailabilityResult?>(null) }
+    var busyQualifiedId by remember { mutableStateOf<String?>(null) }
     var showOrders by remember { mutableStateOf(false) }
     var pendingPurchaseConfirm by remember { mutableStateOf<NumberMarketplaceEntity?>(null) }
     var pendingFreeClaimConfirm by remember { mutableStateOf<NumberMarketplaceEntity?>(null) }
 
-    LaunchedEffect(Unit) {
-        onRefreshCatalog()
+    LaunchedEffect(selectedCountry.iso) {
+        onCountryChanged(selectedCountry.iso)
+        onRefreshCatalog(selectedCountry.iso)
     }
 
     val priceMap = remember(pricingConfigs) {
         val map = mutableMapOf<String, Double>()
-        TogetherNumberCategory.entries.filter { it != TogetherNumberCategory.FREE }.forEach {
-            map[it.name] = it.defaultPriceUsd
-        }
+        TogetherNumberCategory.paidTiers.forEach { map[it.name] = it.defaultPriceUsd }
         pricingConfigs.forEach {
             val mapped = TogetherNumberCategory.fromNameOrNormal(it.category)
             if (mapped != TogetherNumberCategory.FREE) map[mapped.name] = it.priceUsd
@@ -110,37 +118,47 @@ fun TogetherNumberMarketplaceScreen(
         map
     }
 
+    val pricePkrMap = remember(pricingConfigs) {
+        val map = mutableMapOf<String, Long>()
+        TogetherNumberCategory.paidTiers.forEach { map[it.name] = it.defaultPricePkr }
+        pricingConfigs.forEach {
+            val mapped = TogetherNumberCategory.fromNameOrNormal(it.category)
+            if (mapped != TogetherNumberCategory.FREE && it.pricePkr > 0L) map[mapped.name] = it.pricePkr
+        }
+        map
+    }
+
     val categoryOptions = remember(selectedTier) {
         when (selectedTier) {
             NumberTierFilter.FREE -> listOf(TogetherNumberCategory.FREE.name)
-            NumberTierFilter.PAID -> listOf("ALL", "SILVER", "GOLD", "PLATINUM", "GOLDEN")
-            NumberTierFilter.ALL -> listOf("ALL", "FREE", "SILVER", "GOLD", "PLATINUM", "GOLDEN")
+            NumberTierFilter.PAID -> listOf("ALL", "SILVER", "GOLD", "PLATINUM", "DIAMOND", "SUPER_DIAMOND", "DIAMOND_PRO_MAX")
+            NumberTierFilter.ALL -> listOf("ALL", "FREE", "SILVER", "GOLD", "PLATINUM", "DIAMOND", "SUPER_DIAMOND", "DIAMOND_PRO_MAX")
         }
     }
 
     val resolvedListings = remember(
         listings,
         takenNumbers,
+        selectedCountry.iso,
         selectedTier,
         selectedCategory,
         selectedPriceRange,
         selectedSort,
         searchInput,
-        priceMap
+        priceMap,
+        pricePkrMap
     ) {
         val cleanQ = TogetherNumberEngine.normalizeDigits(searchInput).take(10)
         listings.map { item ->
             val cat = TogetherNumberCategory.fromNameOrNormal(item.category)
             val isFree = cat == TogetherNumberCategory.FREE
             val resolvedPrice = if (isFree) 0.0 else (priceMap[cat.name] ?: item.priceUsd)
-            val effectiveStatus = if (item.number in takenNumbers && item.status == "AVAILABLE") {
-                "SOLD"
-            } else {
-                item.status
-            }
-            item.copy(category = cat.name, priceUsd = resolvedPrice, status = effectiveStatus)
+            val resolvedPkr = if (isFree) 0L else (pricePkrMap[cat.name] ?: cat.defaultPricePkr)
+            val effectiveStatus = if (item.qualifiedId in takenNumbers && item.status == "AVAILABLE") "SOLD" else item.status
+            item.copy(category = cat.name, priceUsd = resolvedPrice, pricePkr = resolvedPkr, status = effectiveStatus)
         }.filter { item ->
             val isFree = item.category == TogetherNumberCategory.FREE.name
+            val matchesCountry = CountryCodes.normalizeIso(item.countryIso) == selectedCountry.iso
             val matchesTier = when (selectedTier) {
                 NumberTierFilter.ALL -> true
                 NumberTierFilter.FREE -> isFree
@@ -150,11 +168,11 @@ fun TogetherNumberMarketplaceScreen(
             val matchesAvail = if (selectedTier == NumberTierFilter.FREE) item.status == "AVAILABLE" else true
             val matchesQuery = cleanQ.isEmpty() || item.number.contains(cleanQ)
             val matchesPrice = item.priceUsd >= selectedPriceRange.minUsd && item.priceUsd <= selectedPriceRange.maxUsd
-            matchesTier && matchesCat && matchesAvail && matchesQuery && matchesPrice
+            matchesCountry && matchesTier && matchesCat && matchesAvail && matchesQuery && matchesPrice
         }.let { filtered ->
             when (selectedSort) {
-                NumberSortOption.PRICE_ASC -> filtered.sortedWith(compareBy<NumberMarketplaceEntity> { it.priceUsd }.thenBy { it.number })
-                NumberSortOption.PRICE_DESC -> filtered.sortedWith(compareByDescending<NumberMarketplaceEntity> { it.priceUsd }.thenBy { it.number })
+                NumberSortOption.PRICE_ASC -> filtered.sortedWith(compareBy<NumberMarketplaceEntity> { it.pricePkr }.thenBy { it.priceUsd }.thenBy { it.number })
+                NumberSortOption.PRICE_DESC -> filtered.sortedWith(compareByDescending<NumberMarketplaceEntity> { it.pricePkr }.thenByDescending { it.priceUsd }.thenBy { it.number })
                 NumberSortOption.PATTERN -> filtered.sortedWith(compareBy<NumberMarketplaceEntity> { it.differenceCount }.thenBy { it.number })
             }
         }
@@ -162,19 +180,21 @@ fun TogetherNumberMarketplaceScreen(
 
     pendingPurchaseConfirm?.let { item ->
         val displayPrice = priceMap[item.category] ?: item.priceUsd
+        val displayPkr = pricePkrMap[item.category] ?: item.pricePkr
+        val formatted = item.qualifiedDisplay.ifBlank { CountryCodes.formatQualified(item.countryIso, item.countryDialCode, item.number) }
         AlertDialog(
             onDismissRequest = { pendingPurchaseConfirm = null },
             icon = { Icon(Icons.Default.Security, contentDescription = null, tint = AquaTeal) },
-            title = { Text("Purchase ${TogetherNumberEngine.formatDisplay(item.number)}") },
+            title = { Text("Select $formatted") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "${item.category} • ${item.patternLabel} • ${TogetherNumberEngine.formatUsd(displayPrice)} USD",
+                        text = "${TogetherNumberCategory.fromNameOrNormal(item.category).displayName} • ${item.patternLabel}\n${TogetherNumberEngine.formatPkr(displayPkr)} (${TogetherNumberEngine.formatUsd(displayPrice)} USD)",
                         style = MaterialTheme.typography.titleSmall,
                         color = AmberGold
                     )
                     Text(
-                        text = "Availability is re-checked atomically before creating a PENDING_VERIFICATION order. Ownership transfers only after backend Google Play Billing verification.",
+                        text = "Availability is re-checked atomically on the backend before creating a PENDING_VERIFICATION order. Ownership transfers only after payment verification.",
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
@@ -182,7 +202,7 @@ fun TogetherNumberMarketplaceScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        val chosen = item.copy(priceUsd = displayPrice)
+                        val chosen = item.copy(priceUsd = displayPrice, pricePkr = displayPkr)
                         pendingPurchaseConfirm = null
                         onPlaceOrder(chosen)
                     },
@@ -198,13 +218,14 @@ fun TogetherNumberMarketplaceScreen(
     }
 
     pendingFreeClaimConfirm?.let { item ->
+        val formatted = item.qualifiedDisplay.ifBlank { CountryCodes.formatQualified(item.countryIso, item.countryDialCode, item.number) }
         AlertDialog(
             onDismissRequest = { pendingFreeClaimConfirm = null },
             icon = { Icon(Icons.Default.Diamond, contentDescription = null, tint = AquaTeal) },
             title = { Text("Claim Free Number") },
             text = {
                 Text(
-                    text = "Switch your Together Number to ${TogetherNumberEngine.formatDisplay(item.number)} (FREE • $0.00 USD)? Availability is checked in real time before claiming.",
+                    text = "Switch your Together Number to $formatted (FREE • PKR 0)? Availability is verified atomically on the backend before claiming.",
                     style = MaterialTheme.typography.bodySmall
                 )
             },
@@ -212,8 +233,9 @@ fun TogetherNumberMarketplaceScreen(
                 Button(
                     onClick = {
                         val num = item.number
+                        val iso = item.countryIso
                         pendingFreeClaimConfirm = null
-                        onClaimFreeNumber(num)
+                        onClaimFreeNumber(num, iso)
                     },
                     modifier = Modifier.testTag("marketplace_confirm_free_claim_button")
                 ) {
@@ -252,7 +274,7 @@ fun TogetherNumberMarketplaceScreen(
                     )
                 }
                 IconButton(
-                    onClick = onRefreshCatalog,
+                    onClick = { onRefreshCatalog(selectedCountry.iso) },
                     modifier = Modifier.testTag("marketplace_refresh_button")
                 ) {
                     Icon(Icons.Default.Refresh, contentDescription = "Refresh live availability", tint = AquaTeal)
@@ -286,8 +308,10 @@ fun TogetherNumberMarketplaceScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Your Together Number", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text(
-                                text = if (myTogetherNumber.isNotBlank()) TogetherNumberEngine.formatDisplay(myTogetherNumber) else "Pending assignment",
-                                style = MaterialTheme.typography.titleLarge,
+                                text = if (myTogetherNumber.isNotBlank()) {
+                                    CountryCodes.formatQualified(myCountryIso, myCountryDialCode, myTogetherNumber, includeFlag = true)
+                                } else "Pending assignment",
+                                style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -336,25 +360,34 @@ fun TogetherNumberMarketplaceScreen(
                 item {
                     GlassCard(accentBorder = ElectricIndigo.copy(alpha = 0.45f)) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("Search Together Numbers", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text("Country & Together Number Search", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            CountrySelectorField(
+                                selectedCountry = selectedCountry,
+                                onCountrySelected = { c ->
+                                    selectedCountry = c
+                                    availabilityResult = null
+                                },
+                                label = "Together Number Country",
+                                testTagPrefix = "marketplace_country"
+                            )
                             TogetherNumberSearchBar(
                                 query = searchInput,
                                 onQueryChange = {
                                     searchInput = it
                                     availabilityResult = null
                                 },
-                                placeholder = "Search full 10-digit or partial digits (e.g. 777)",
+                                placeholder = "Search 10-digit (incl. 0000000000) or partial",
                                 searchFieldTag = "marketplace_check_input",
                                 clearButtonTag = "marketplace_search_clear",
                                 checkButtonTag = "marketplace_check_button",
                                 onCheckExact = {
                                     scope.launch {
-                                        availabilityResult = onCheckAvailability(searchInput)
+                                        availabilityResult = onCheckAvailability(searchInput, selectedCountry.iso)
                                     }
                                 }
                             )
                             Text(
-                                text = "Pattern tiers (highest first): Golden (9–10/full) • Platinum (7–8/multi-group) • Gold (5–6) • Silver (2–4) • Free (random).",
+                                text = "7 tiers: DIAMOND PRO MAX (0000000000 • PKR 500,000) • SUPER DIAMOND (all same 1–9 • PKR 150,000) • DIAMOND • PLATINUM • GOLD • SILVER • FREE.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -473,22 +506,34 @@ fun TogetherNumberMarketplaceScreen(
                         }
                     }
                 } else {
-                    items(resolvedListings, key = { it.number }) { item ->
+                    items(resolvedListings, key = { it.qualifiedId }) { item ->
                         val cat = TogetherNumberCategory.fromNameOrNormal(item.category)
                         val isFree = cat == TogetherNumberCategory.FREE
-                        val displayPrice = if (isFree) 0.0 else (priceMap[item.category] ?: item.priceUsd)
+                        val displayUsd = if (isFree) 0.0 else (priceMap[item.category] ?: item.priceUsd)
+                        val displayPkr = if (isFree) 0L else (pricePkrMap[item.category] ?: item.pricePkr)
                         TogetherNumberResultCard(
                             item = item,
-                            displayPriceUsd = displayPrice,
-                            actionLabel = if (isFree) "Claim Free" else "Purchase (${TogetherNumberEngine.formatUsd(displayPrice)})",
+                            displayPriceUsd = displayUsd,
+                            displayPricePkr = displayPkr,
+                            isLoading = busyQualifiedId == item.qualifiedId,
+                            actionLabel = if (isFree) "SELECT • Claim Free" else "SELECT • ${TogetherNumberEngine.formatPkr(displayPkr)}",
                             onActionClick = {
-                                if (isFree) {
-                                    pendingFreeClaimConfirm = item
-                                } else {
-                                    pendingPurchaseConfirm = item
+                                if (busyQualifiedId != null) return@TogetherNumberResultCard
+                                busyQualifiedId = item.qualifiedId
+                                scope.launch {
+                                    val live = onCheckAvailability(item.number, item.countryIso)
+                                    busyQualifiedId = null
+                                    availabilityResult = live
+                                    if (live.available && live.listing != null) {
+                                        if (live.isFree) {
+                                            pendingFreeClaimConfirm = live.listing
+                                        } else {
+                                            pendingPurchaseConfirm = live.listing
+                                        }
+                                    }
                                 }
                             },
-                            testTag = "marketplace_buy_${item.number}"
+                            testTag = "marketplace_buy_${item.qualifiedId}"
                         )
                     }
                 }

@@ -66,6 +66,7 @@ import com.example.model.ContactEntry
 import com.example.p2p.fromCsv
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.AquaTeal
+import com.example.ui.theme.CoralRose
 import com.example.ui.theme.ElectricIndigo
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.ObsidianDeep
@@ -80,7 +81,11 @@ fun WorkSpreadsheetEditorScreen(
     onBack: () -> Unit,
     onSave: (title: String, data: SpreadsheetData, createSnapshot: Boolean) -> Unit,
     onShareMembers: (List<String>) -> Unit,
-    onReturnToMeeting: () -> Unit
+    onReturnToMeeting: () -> Unit,
+    googleAccessToken: String = "",
+    googleSyncBusy: Boolean = false,
+    onPullGoogleSheet: (spreadsheetIdOrUrl: String, range: String, token: String) -> Unit = { _, _, _ -> },
+    onPushGoogleSheet: (currentData: SpreadsheetData, spreadsheetIdOrUrl: String, range: String, token: String) -> Unit = { _, _, _, _ -> }
 ) {
     BackHandler(onBack = onBack)
 
@@ -91,6 +96,7 @@ fun WorkSpreadsheetEditorScreen(
     var formulaDraft by remember(spreadsheet.id, selectedCell) { mutableStateOf(sheet.cells[selectedCell].orEmpty()) }
     var showHistory by remember { mutableStateOf(false) }
     var showShare by remember { mutableStateOf(false) }
+    var showGoogleSheets by remember { mutableStateOf(false) }
 
     // Merge incoming collaborator updates live without losing unsaved local cell edits.
     LaunchedEffect(spreadsheet.sheetJson, spreadsheet.updatedAtMs, spreadsheet.title) {
@@ -182,6 +188,78 @@ fun WorkSpreadsheetEditorScreen(
         )
     }
 
+    if (showGoogleSheets) {
+        var gsId by remember(spreadsheet.googleSpreadsheetId) { mutableStateOf(spreadsheet.googleSpreadsheetId) }
+        var gsRange by remember(spreadsheet.googleSheetRange) { mutableStateOf(spreadsheet.googleSheetRange.ifBlank { "Sheet1!A1:Z100" }) }
+        var gsToken by remember(googleAccessToken) { mutableStateOf(googleAccessToken) }
+        AlertDialog(
+            onDismissRequest = { showGoogleSheets = false },
+            title = { Text("Google Sheets Sync (API v4)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val statusColor = when (spreadsheet.syncStatus) {
+                        "SYNCED_GOOGLE_SHEETS" -> EmeraldLive
+                        "GOOGLE_AUTH_REQUIRED", "SYNC_ERROR" -> CoralRose
+                        else -> AmberGold
+                    }
+                    Surface(shape = RoundedCornerShape(8.dp), color = statusColor.copy(alpha = 0.14f), modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(8.dp)) {
+                            Text("Status: ${spreadsheet.syncStatus}", style = MaterialTheme.typography.labelMedium, color = statusColor, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = spreadsheet.googleSyncError.ifBlank {
+                                    if (spreadsheet.syncStatus == "SYNCED_GOOGLE_SHEETS") "Changes verified synced with Google Sheets."
+                                    else "Changes remain local/cloud until OAuth Sheets sync succeeds."
+                                },
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = gsId,
+                        onValueChange = { gsId = it.trim() },
+                        label = { Text("Google Spreadsheet ID or URL") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("gsheets_id_input")
+                    )
+                    OutlinedTextField(
+                        value = gsRange,
+                        onValueChange = { gsRange = it.trim() },
+                        label = { Text("Cell Range (e.g. Sheet1!A1:Z100)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("gsheets_range_input")
+                    )
+                    OutlinedTextField(
+                        value = gsToken,
+                        onValueChange = { gsToken = it.trim() },
+                        label = { Text("OAuth Bearer Token (scope: spreadsheets)") },
+                        singleLine = true,
+                        supportingText = { Text("Requires https://www.googleapis.com/auth/spreadsheets") },
+                        modifier = Modifier.fillMaxWidth().testTag("gsheets_token_input")
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = { onPullGoogleSheet(gsId, gsRange, gsToken) },
+                            enabled = !googleSyncBusy && gsId.isNotBlank(),
+                            modifier = Modifier.weight(1f).testTag("gsheets_pull_button")
+                        ) {
+                            Text(if (googleSyncBusy) "..." else "Pull")
+                        }
+                        Button(
+                            onClick = { onPushGoogleSheet(sheet, gsId, gsRange, gsToken) },
+                            enabled = !googleSyncBusy && gsId.isNotBlank(),
+                            modifier = Modifier.weight(1f).testTag("gsheets_push_button")
+                        ) {
+                            Text(if (googleSyncBusy) "..." else "Push")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showGoogleSheets = false }) { Text("Close") }
+            }
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -207,6 +285,17 @@ fun WorkSpreadsheetEditorScreen(
                     singleLine = true,
                     modifier = Modifier.weight(1f).testTag("sheet_title_input")
                 )
+                IconButton(onClick = { showGoogleSheets = true }, modifier = Modifier.testTag("sheet_google_sync_button")) {
+                    Icon(
+                        imageVector = Icons.Default.Share,
+                        contentDescription = "Google Sheets sync",
+                        tint = when (spreadsheet.syncStatus) {
+                            "SYNCED_GOOGLE_SHEETS" -> EmeraldLive
+                            "GOOGLE_AUTH_REQUIRED", "SYNC_ERROR" -> CoralRose
+                            else -> AmberGold
+                        }
+                    )
+                }
                 IconButton(onClick = { showHistory = true }) {
                     Icon(Icons.Default.History, contentDescription = "Version history")
                 }

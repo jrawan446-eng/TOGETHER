@@ -72,16 +72,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.core.CountryCodes
 import com.example.core.UiState
+import com.example.data.local.FriendRequestEntity
 import com.example.model.ContactEntry
 import com.example.model.DevicePhoneContact
 import com.example.model.PublicProfile
 import com.example.model.UserPrivate
 import com.example.ui.components.GlassCard
 import com.example.ui.components.PresenceAvatar
+import com.example.ui.theme.AmberGold
 import com.example.ui.theme.AquaTeal
 import com.example.ui.theme.CoralRose
 import com.example.ui.theme.ElectricIndigo
+import com.example.ui.theme.EmeraldLive
+
+private enum class FriendsTabFilter { FRIENDS, INCOMING, SENT }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -94,6 +100,8 @@ fun ContactsTabScreen(
     deviceContacts: List<DevicePhoneContact>,
     lanPeersCount: Int,
     currentUserId: String,
+    incomingRequests: List<FriendRequestEntity> = emptyList(),
+    outgoingRequests: List<FriendRequestEntity> = emptyList(),
     onSearchGlobal: (String) -> Unit,
     onOpenQrDiscovery: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -101,6 +109,10 @@ fun ContactsTabScreen(
     onToggleTheme: (UserPrivate) -> Unit,
     onUpdatePrivacy: (String, String) -> Unit,
     onAddContact: (PublicProfile) -> Unit,
+    onSendFriendRequest: (PublicProfile) -> Unit = {},
+    onAcceptFriendRequest: (FriendRequestEntity) -> Unit = {},
+    onRespondFriendRequest: (FriendRequestEntity, String) -> Unit = { _, _ -> },
+    onRemoveFriend: (String, String) -> Unit = { _, _ -> },
     onStartChat: (PublicProfile) -> Unit,
     onCallContact: (String, String, Boolean) -> Unit,
     onToggleFavorite: (ContactEntry) -> Unit,
@@ -111,14 +123,85 @@ fun ContactsTabScreen(
 ) {
     val context = LocalContext.current
     var searchQuery by remember { mutableStateOf("") }
+    var friendFilterQuery by remember { mutableStateOf("") }
+    var activeFilter by remember { mutableStateOf(FriendsTabFilter.FRIENDS) }
+    var selectedFriendProfile by remember { mutableStateOf<ContactEntry?>(null) }
     var reportTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var reportReason by remember { mutableStateOf("Spam or Harassment") }
     var reportDetails by remember { mutableStateOf("") }
 
-    val contactsPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) onSyncDeviceContacts()
+    selectedFriendProfile?.let { friend ->
+        val blocked = myProfile?.blockedUids.orEmpty()
+        val isBlocked = friend.contactUid in blocked
+        val displayNumber = formatContactNumber(friend)
+        AlertDialog(
+            onDismissRequest = { selectedFriendProfile = null },
+            title = { Text(friend.displayName) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        PresenceAvatar(friend.displayName, friend.avatarColorHex, !isBlocked, 52.dp)
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text("@${friend.username}", style = MaterialTheme.typography.titleSmall, color = AquaTeal)
+                            if (displayNumber.isNotBlank()) {
+                                Text(displayNumber, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                            }
+                            Text(
+                                text = if (isBlocked) "Blocked" else "Status: ${friend.friendshipStatus.ifBlank { "FRIEND" }}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isBlocked) CoralRose else EmeraldLive
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = {
+                                selectedFriendProfile = null
+                                onStartChat(
+                                    PublicProfile(
+                                        id = friend.contactUid,
+                                        userId = friend.contactUid,
+                                        username = friend.username,
+                                        displayName = friend.displayName,
+                                        avatarColorHex = friend.avatarColorHex,
+                                        togetherNumber = friend.togetherNumber,
+                                        togetherCountryIso = friend.togetherCountryIso,
+                                        togetherCountryDialCode = friend.togetherCountryDialCode
+                                    )
+                                )
+                            },
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                        ) { Text("Chat") }
+                        OutlinedButton(
+                            onClick = {
+                                selectedFriendProfile = null
+                                onCallContact(friend.contactUid, friend.displayName, false)
+                            },
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                        ) { Text("Audio") }
+                        OutlinedButton(
+                            onClick = {
+                                selectedFriendProfile = null
+                                onCallContact(friend.contactUid, friend.displayName, true)
+                            },
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                        ) { Text("Video") }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val uid = friend.contactUid
+                    val name = friend.displayName
+                    selectedFriendProfile = null
+                    onRemoveFriend(uid, name)
+                }) { Text("Remove Friend", color = CoralRose) }
+            },
+            dismissButton = {
+                TextButton(onClick = { selectedFriendProfile = null }) { Text("Close") }
+            }
+        )
     }
 
     if (reportTarget != null) {
@@ -157,6 +240,8 @@ fun ContactsTabScreen(
         )
     }
 
+    val allContacts = (contactsState as? UiState.Success)?.data.orEmpty()
+
     LazyColumn(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -169,12 +254,12 @@ fun ContactsTabScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Contacts & Identity", style = MaterialTheme.typography.headlineLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Friends & Identity", style = MaterialTheme.typography.headlineLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Wifi, contentDescription = null, tint = AquaTeal, modifier = Modifier.size(14.dp))
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = "Nearby Wi-Fi LAN Peers: $lanPeersCount",
+                            text = "Nearby LAN: $lanPeersCount • Together # Identity",
                             style = MaterialTheme.typography.labelSmall,
                             color = AquaTeal
                         )
@@ -201,9 +286,16 @@ fun ContactsTabScreen(
             }
         }
 
-        // My Identity & Privacy Settings Card
+        // My Identity & Privacy Quick Card
         if (myProfile != null) {
             item {
+                val myQualified = if (myProfile.togetherNumber.length == 10) {
+                    CountryCodes.formatQualified(
+                        myProfile.togetherCountryIso,
+                        myProfile.togetherCountryDialCode,
+                        myProfile.togetherNumber
+                    )
+                } else "Pending"
                 GlassCard(accentBorder = ElectricIndigo.copy(alpha = 0.55f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         PresenceAvatar(
@@ -216,7 +308,7 @@ fun ContactsTabScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(myProfile.displayName, style = MaterialTheme.typography.titleLarge)
                             Text(
-                                text = "@${myProfile.username} • #${myProfile.togetherNumber.ifBlank { "Pending" }} (${myProfile.togetherNumberCategory})",
+                                text = "@${myProfile.username} • $myQualified",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = AquaTeal
                             )
@@ -236,7 +328,7 @@ fun ContactsTabScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -261,36 +353,26 @@ fun ContactsTabScreen(
                             modifier = Modifier.testTag("theme_toggle_switch")
                         )
                     }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text("Last Seen Privacy", style = MaterialTheme.typography.labelMedium)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        listOf("EVERYONE", "CONTACTS", "NOBODY").forEach { mode ->
-                            FilterChip(
-                                selected = myProfile.lastSeenVisibility == mode,
-                                onClick = { onUpdatePrivacy(mode, myProfile.whoCanMessage) },
-                                label = { Text(mode.lowercase().replaceFirstChar { it.uppercase() }) }
-                            )
-                        }
-                    }
                 }
             }
         }
 
-        // Global Search & Invite
+        // Global Together Number Search & Friend Request
         item {
             GlassCard {
-                Text("Global Discovery", style = MaterialTheme.typography.titleMedium)
+                Text("Find by Together Number", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Search country-qualified Together Number (e.g. +92 1234567890) or @username — no mobile contacts required.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
-                        placeholder = { Text("Search @username or Together #...") },
+                        placeholder = { Text("Together # or @username...") },
                         leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
@@ -366,102 +448,300 @@ fun ContactsTabScreen(
                 Text("Search Results", style = MaterialTheme.typography.titleSmall, color = AquaTeal)
             }
             items(searchResults, key = { "sr_${it.userId}" }) { profile ->
+                val isFriend = allContacts.any { it.contactUid == profile.userId }
+                val isPendingOut = outgoingRequests.any { it.receiverUid == profile.userId }
                 DirectoryProfileRow(
                     profile = profile,
-                    onAdd = { onAddContact(profile) },
+                    isSelf = profile.userId == currentUserId,
+                    isAlreadyFriend = isFriend,
+                    isRequestSent = isPendingOut,
+                    onSendRequest = { onSendFriendRequest(profile) },
                     onChat = { onStartChat(profile) }
                 )
             }
         }
 
-        // Saved Contacts
+        // Friends / Incoming Requests / Sent Requests Tab Chips
         item {
-            Text("My Contacts", style = MaterialTheme.typography.titleMedium)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                FilterChip(
+                    selected = activeFilter == FriendsTabFilter.FRIENDS,
+                    onClick = { activeFilter = FriendsTabFilter.FRIENDS },
+                    label = { Text("Friends (${allContacts.size})") },
+                    modifier = Modifier.testTag("friends_filter_friends")
+                )
+                FilterChip(
+                    selected = activeFilter == FriendsTabFilter.INCOMING,
+                    onClick = { activeFilter = FriendsTabFilter.INCOMING },
+                    label = {
+                        Text(
+                            text = if (incomingRequests.isNotEmpty()) "Incoming (${incomingRequests.size})" else "Incoming",
+                            color = if (incomingRequests.isNotEmpty() && activeFilter != FriendsTabFilter.INCOMING) AmberGold else ColorUnspecifiedOrCurrent
+                        )
+                    },
+                    modifier = Modifier.testTag("friends_filter_incoming")
+                )
+                FilterChip(
+                    selected = activeFilter == FriendsTabFilter.SENT,
+                    onClick = { activeFilter = FriendsTabFilter.SENT },
+                    label = { Text("Sent (${outgoingRequests.size})") },
+                    modifier = Modifier.testTag("friends_filter_sent")
+                )
+            }
         }
 
-        when (contactsState) {
-            UiState.Loading -> item { CircularProgressIndicator() }
-            is UiState.Error -> item {
-                Text(contactsState.message, color = MaterialTheme.colorScheme.error)
-            }
-            is UiState.Success -> {
-                val blocked = myProfile?.blockedUids.orEmpty()
-                if (contactsState.data.isEmpty()) {
+        when (activeFilter) {
+            FriendsTabFilter.INCOMING -> {
+                if (incomingRequests.isEmpty()) {
                     item {
-                        Text(
-                            text = "No saved contacts yet. Search globally above or tap anyone in the directory below.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        GlassCard {
+                            Text(
+                                text = "No pending friend requests right now.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 } else {
-                    items(contactsState.data, key = { it.contactUid }) { contact ->
-                        val isBlocked = contact.contactUid in blocked
-                        var menuOpen by remember { mutableStateOf(false) }
-                        GlassCard {
+                    items(incomingRequests, key = { "in_${it.requestId}" }) { req ->
+                        GlassCard(accentBorder = AmberGold.copy(alpha = 0.5f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                PresenceAvatar(contact.displayName, contact.avatarColorHex, !isBlocked, 44.dp)
+                                PresenceAvatar(req.senderName, req.senderAvatarColorHex, true, 46.dp)
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
+                                    Text(req.senderName, style = MaterialTheme.typography.titleSmall)
                                     Text(
-                                        text = contact.displayName,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "@${contact.username}" +
-                                            (if (contact.phoneLabel.isNotBlank()) " • #${contact.phoneLabel}" else "") +
-                                            (if (isBlocked) " • Blocked" else ""),
+                                        text = req.senderQualifiedDisplay.ifBlank { "@${req.senderUsername}" },
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = if (isBlocked) CoralRose else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        color = AquaTeal
                                     )
                                 }
-                                IconButton(onClick = { onToggleFavorite(contact) }) {
-                                    Icon(
-                                        imageVector = if (contact.favorite) Icons.Default.Star else Icons.Default.StarBorder,
-                                        contentDescription = "Favorite contact",
-                                        tint = if (contact.favorite) AquaTeal else MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Button(
+                                    onClick = { onAcceptFriendRequest(req) },
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("accept_request_${req.requestId}")
+                                ) { Text("Accept") }
+                                OutlinedButton(
+                                    onClick = { onRespondFriendRequest(req, "REJECTED") },
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("reject_request_${req.requestId}")
+                                ) { Text("Reject") }
+                                TextButton(
+                                    onClick = { onRespondFriendRequest(req, "IGNORED") },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) { Text("Ignore") }
+                                TextButton(
+                                    onClick = { onRespondFriendRequest(req, "BLOCKED") },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) { Text("Block", color = CoralRose) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            FriendsTabFilter.SENT -> {
+                if (outgoingRequests.isEmpty()) {
+                    item {
+                        GlassCard {
+                            Text(
+                                text = "No sent friend requests pending.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                } else {
+                    items(outgoingRequests, key = { "out_${it.requestId}" }) { req ->
+                        GlassCard {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                PresenceAvatar(
+                                    req.receiverName.ifBlank { req.receiverUsername },
+                                    "#6366F1",
+                                    false,
+                                    44.dp
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(req.receiverName.ifBlank { req.receiverUsername }, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        text = "${req.receiverQualifiedDisplay.ifBlank { "@${req.receiverUsername}" }} • Pending",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = AmberGold
                                     )
                                 }
-                                IconButton(onClick = { onCallContact(contact.contactUid, contact.displayName, false) }) {
-                                    Icon(Icons.Default.Call, contentDescription = "Voice call", tint = AquaTeal)
-                                }
-                                IconButton(onClick = { onCallContact(contact.contactUid, contact.displayName, true) }) {
-                                    Icon(Icons.Default.Videocam, contentDescription = "Video call", tint = ElectricIndigo)
-                                }
-                                Box {
-                                    IconButton(onClick = { menuOpen = true }) {
-                                        Icon(Icons.Default.MoreVert, contentDescription = "More contact actions")
-                                    }
-                                    DropdownMenu(
-                                        expanded = menuOpen,
-                                        onDismissRequest = { menuOpen = false }
-                                    ) {
-                                        DropdownMenuItem(
-                                            text = { Text(if (isBlocked) "Unblock User" else "Block User") },
-                                            leadingIcon = {
-                                                Icon(
-                                                    Icons.Default.Block,
-                                                    contentDescription = null,
-                                                    tint = if (isBlocked) AquaTeal else CoralRose
+                                TextButton(
+                                    onClick = { onRespondFriendRequest(req, "CANCELLED") },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) { Text("Cancel", color = CoralRose) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            FriendsTabFilter.FRIENDS -> {
+                if (allContacts.isNotEmpty()) {
+                    item {
+                        OutlinedTextField(
+                            value = friendFilterQuery,
+                            onValueChange = { friendFilterQuery = it },
+                            placeholder = { Text("Filter friends by name, @handle, or #...") },
+                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("friends_local_filter_input")
+                        )
+                    }
+                }
+
+                when (contactsState) {
+                    UiState.Loading -> item { CircularProgressIndicator() }
+                    is UiState.Error -> item {
+                        Text(contactsState.message, color = MaterialTheme.colorScheme.error)
+                    }
+                    is UiState.Success -> {
+                        val blocked = myProfile?.blockedUids.orEmpty()
+                        val filtered = if (friendFilterQuery.isBlank()) {
+                            contactsState.data
+                        } else {
+                            val q = friendFilterQuery.trim()
+                            contactsState.data.filter { c ->
+                                c.displayName.contains(q, ignoreCase = true) ||
+                                    c.username.contains(q, ignoreCase = true) ||
+                                    c.togetherNumber.contains(q) ||
+                                    c.phoneLabel.contains(q, ignoreCase = true)
+                            }
+                        }
+                        if (filtered.isEmpty()) {
+                            item {
+                                Text(
+                                    text = if (friendFilterQuery.isBlank()) {
+                                        "No friends yet. Search by Together Number above and send a friend request."
+                                    } else {
+                                        "No friends match \"$friendFilterQuery\"."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            items(filtered, key = { it.contactUid }) { contact ->
+                                val isBlocked = contact.contactUid in blocked
+                                var menuOpen by remember { mutableStateOf(false) }
+                                val numLabel = formatContactNumber(contact)
+                                GlassCard(
+                                    modifier = Modifier.clickable { selectedFriendProfile = contact }
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        PresenceAvatar(contact.displayName, contact.avatarColorHex, !isBlocked, 44.dp)
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = contact.displayName,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "@${contact.username}" +
+                                                    (if (numLabel.isNotBlank()) " • $numLabel" else "") +
+                                                    (if (isBlocked) " • Blocked" else ""),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = if (isBlocked) CoralRose else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        IconButton(onClick = { onToggleFavorite(contact) }) {
+                                            Icon(
+                                                imageVector = if (contact.favorite) Icons.Default.Star else Icons.Default.StarBorder,
+                                                contentDescription = "Favorite friend",
+                                                tint = if (contact.favorite) AquaTeal else MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        IconButton(onClick = { onCallContact(contact.contactUid, contact.displayName, false) }) {
+                                            Icon(Icons.Default.Call, contentDescription = "Audio call", tint = AquaTeal)
+                                        }
+                                        IconButton(onClick = { onCallContact(contact.contactUid, contact.displayName, true) }) {
+                                            Icon(Icons.Default.Videocam, contentDescription = "Video call", tint = ElectricIndigo)
+                                        }
+                                        Box {
+                                            IconButton(onClick = { menuOpen = true }) {
+                                                Icon(Icons.Default.MoreVert, contentDescription = "More friend actions")
+                                            }
+                                            DropdownMenu(
+                                                expanded = menuOpen,
+                                                onDismissRequest = { menuOpen = false }
+                                            ) {
+                                                DropdownMenuItem(
+                                                    text = { Text("View Profile") },
+                                                    leadingIcon = { Icon(Icons.Default.Contacts, contentDescription = null) },
+                                                    onClick = {
+                                                        menuOpen = false
+                                                        selectedFriendProfile = contact
+                                                    }
                                                 )
-                                            },
-                                            onClick = {
-                                                menuOpen = false
-                                                onToggleBlock(contact.contactUid)
+                                                DropdownMenuItem(
+                                                    text = { Text("Start Chat") },
+                                                    leadingIcon = { Icon(Icons.Default.Chat, contentDescription = null, tint = ElectricIndigo) },
+                                                    onClick = {
+                                                        menuOpen = false
+                                                        onStartChat(
+                                                            PublicProfile(
+                                                                id = contact.contactUid,
+                                                                userId = contact.contactUid,
+                                                                username = contact.username,
+                                                                displayName = contact.displayName,
+                                                                avatarColorHex = contact.avatarColorHex,
+                                                                togetherNumber = contact.togetherNumber,
+                                                                togetherCountryIso = contact.togetherCountryIso,
+                                                                togetherCountryDialCode = contact.togetherCountryDialCode
+                                                            )
+                                                        )
+                                                    }
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("Remove Friend") },
+                                                    leadingIcon = { Icon(Icons.Default.Block, contentDescription = null, tint = AmberGold) },
+                                                    onClick = {
+                                                        menuOpen = false
+                                                        onRemoveFriend(contact.contactUid, contact.displayName)
+                                                    }
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text(if (isBlocked) "Unblock User" else "Block User") },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            Icons.Default.Block,
+                                                            contentDescription = null,
+                                                            tint = if (isBlocked) AquaTeal else CoralRose
+                                                        )
+                                                    },
+                                                    onClick = {
+                                                        menuOpen = false
+                                                        onToggleBlock(contact.contactUid)
+                                                    }
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("Report User") },
+                                                    leadingIcon = { Icon(Icons.Default.Flag, contentDescription = null) },
+                                                    onClick = {
+                                                        menuOpen = false
+                                                        reportTarget = contact.contactUid to contact.displayName
+                                                    }
+                                                )
                                             }
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("Report User") },
-                                            leadingIcon = { Icon(Icons.Default.Flag, contentDescription = null) },
-                                            onClick = {
-                                                menuOpen = false
-                                                reportTarget = contact.contactUid to contact.displayName
-                                            }
-                                        )
+                                        }
                                     }
                                 }
                             }
@@ -472,17 +752,20 @@ fun ContactsTabScreen(
         }
 
         // Global Directory Preview (Together Number identity only — no phone book sync)
-
-        // Global Directory Preview
         val others = directoryUsers.filter { it.userId != currentUserId }
         if (others.isNotEmpty()) {
             item {
                 Text("Global TOGETHER Directory", style = MaterialTheme.typography.titleMedium)
             }
             items(others, key = { "dir_${it.userId}" }) { profile ->
+                val isFriend = allContacts.any { it.contactUid == profile.userId }
+                val isPendingOut = outgoingRequests.any { it.receiverUid == profile.userId }
                 DirectoryProfileRow(
                     profile = profile,
-                    onAdd = { onAddContact(profile) },
+                    isSelf = false,
+                    isAlreadyFriend = isFriend,
+                    isRequestSent = isPendingOut,
+                    onSendRequest = { onSendFriendRequest(profile) },
                     onChat = { onStartChat(profile) }
                 )
             }
@@ -492,26 +775,61 @@ fun ContactsTabScreen(
     }
 }
 
+private val ColorUnspecifiedOrCurrent = androidx.compose.ui.graphics.Color.Unspecified
+
+private fun formatContactNumber(contact: ContactEntry): String {
+    return when {
+        contact.togetherNumber.length == 10 ->
+            CountryCodes.formatQualified(contact.togetherCountryIso, contact.togetherCountryDialCode, contact.togetherNumber)
+        contact.phoneLabel.isNotBlank() -> contact.phoneLabel
+        else -> ""
+    }
+}
+
 @Composable
 private fun DirectoryProfileRow(
     profile: PublicProfile,
-    onAdd: () -> Unit,
+    isSelf: Boolean,
+    isAlreadyFriend: Boolean,
+    isRequestSent: Boolean,
+    onSendRequest: () -> Unit,
     onChat: () -> Unit
 ) {
+    val qualifiedLabel = if (profile.togetherNumber.length == 10) {
+        CountryCodes.formatQualified(
+            profile.togetherCountryIso.ifBlank { "PK" },
+            profile.togetherCountryDialCode.ifBlank { "+92" },
+            profile.togetherNumber
+        )
+    } else ""
+
     GlassCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             PresenceAvatar(profile.displayName, profile.avatarColorHex, profile.online, 44.dp)
             Spacer(modifier = Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(profile.displayName, style = MaterialTheme.typography.titleSmall)
+                Text(profile.displayName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    text = "@${profile.username}" + (if (profile.togetherNumber.isNotBlank()) " • #${profile.togetherNumber}" else ""),
+                    text = "@${profile.username}" + (if (qualifiedLabel.isNotBlank()) " • $qualifiedLabel" else ""),
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            IconButton(onClick = onAdd) {
-                Icon(Icons.Default.PersonAdd, contentDescription = "Add contact", tint = AquaTeal)
+            if (!isSelf && !isAlreadyFriend) {
+                Button(
+                    onClick = onSendRequest,
+                    enabled = !isRequestSent,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("send_friend_request_${profile.userId}")
+                ) {
+                    Icon(Icons.Default.PersonAdd, contentDescription = "Send friend request", modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(if (isRequestSent) "Sent" else "Add Friend", style = MaterialTheme.typography.labelSmall)
+                }
             }
             IconButton(onClick = onChat) {
                 Icon(Icons.Default.Chat, contentDescription = "Open chat", tint = ElectricIndigo)

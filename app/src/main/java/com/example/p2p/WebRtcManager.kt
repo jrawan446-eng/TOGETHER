@@ -306,6 +306,32 @@ class WebRtcManager(
                 _state.value = _state.value.copy(connectionState = mapped)
             }
 
+            override fun onConnectionChange(newState: PeerConnection.PeerConnectionState?) {
+                val mapped = when (newState) {
+                    PeerConnection.PeerConnectionState.CONNECTED -> {
+                        disconnectRestartJob?.cancel()
+                        "CONNECTED"
+                    }
+                    PeerConnection.PeerConnectionState.FAILED -> {
+                        scope.launch { restartIceIfActive() }
+                        "FAILED"
+                    }
+                    PeerConnection.PeerConnectionState.DISCONNECTED -> {
+                        disconnectRestartJob?.cancel()
+                        disconnectRestartJob = scope.launch {
+                            delay(2_800L)
+                            if (_state.value.connectionState == "DISCONNECTED") {
+                                restartIceIfActive()
+                            }
+                        }
+                        "DISCONNECTED"
+                    }
+                    PeerConnection.PeerConnectionState.CLOSED -> "DISCONNECTED"
+                    else -> "CONNECTING"
+                }
+                _state.value = _state.value.copy(connectionState = mapped)
+            }
+
             override fun onIceConnectionReceivingChange(receiving: Boolean) {}
             override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {}
 
@@ -385,9 +411,9 @@ class WebRtcManager(
 
     private fun assignRemoteVideoTrack(track: VideoTrack, streamId: String) {
         val currentCam = _state.value.remoteVideoTrack
-        if (streamId.contains("SCREEN", ignoreCase = true) ||
-            (currentCam != null && currentCam.id() != track.id())
-        ) {
+        val isScreenTrack = streamId.contains("SCREEN", ignoreCase = true) ||
+            track.id().contains("SCREEN", ignoreCase = true)
+        if (isScreenTrack || (currentCam != null && currentCam.id() != track.id())) {
             _state.value = _state.value.copy(remoteScreenTrack = track)
         } else {
             _state.value = _state.value.copy(remoteVideoTrack = track)
@@ -532,7 +558,15 @@ class WebRtcManager(
         file: File,
         mediaType: String
     ) {
+        val maxTransferBytes = 25L * 1024L * 1024L // 25 MB safety limit for in-memory P2P chunking
         if (!file.exists()) return
+        if (file.length() > maxTransferBytes) {
+            Log.w(TAG, "File ${file.name} exceeds 25 MB P2P limit (${file.length()} bytes)")
+            _state.value = _state.value.copy(
+                lastTransferProgress = _state.value.lastTransferProgress + (messageId to -1f)
+            )
+            return
+        }
         cancelledTransfers.remove(messageId)
         scope.launch {
             // Wait up to 4.5s for freshly created DataChannel to become OPEN
@@ -662,7 +696,7 @@ class WebRtcManager(
             localScreenTrack = track
             screenSender = pc.addTrack(track, listOf("TOGETHER_SCREEN_STREAM"))
             _state.value = _state.value.copy(localScreenTrack = track, screenSharingActive = true)
-            if (activePeerUid.isNotBlank()) {
+            if (activePeerUid.isNotBlank() && pc.signalingState() == PeerConnection.SignalingState.STABLE) {
                 createAndSendOffer(pc, activePeerUid, iceRestart = false)
             }
         } catch (e: Exception) {

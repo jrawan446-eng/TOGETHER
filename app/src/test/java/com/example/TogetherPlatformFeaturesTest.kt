@@ -23,26 +23,37 @@ import org.robolectric.annotation.Config
 class TogetherPlatformFeaturesTest {
 
     @Test
-    fun `together number classification follows strict GOLDEN to FREE pattern priority`() {
-        // GOLDEN (highest tier: 9–10 matching / full-number patterns)
-        val goldenSolid = TogetherNumberEngine.classify("9999999999")
-        assertEquals(TogetherNumberCategory.GOLDEN, goldenSolid.category)
+    fun `together number classification follows strict DIAMOND_PRO_MAX to FREE pattern priority`() {
+        // DIAMOND PRO MAX (exclusively 0000000000 — PKR 500,000)
+        val proMax = TogetherNumberEngine.classify("0000000000")
+        assertEquals(TogetherNumberCategory.DIAMOND_PRO_MAX, proMax.category)
+        assertEquals(500_000L, proMax.defaultPricePkr)
 
-        val goldenNine = TogetherNumberEngine.classify("7777777778")
-        assertEquals(TogetherNumberCategory.GOLDEN, goldenNine.category)
+        // SUPER DIAMOND (all 10 digits identical 1–9 — PKR 150,000)
+        val superDiamond9 = TogetherNumberEngine.classify("9999999999")
+        assertEquals(TogetherNumberCategory.SUPER_DIAMOND, superDiamond9.category)
+        assertEquals(150_000L, superDiamond9.defaultPricePkr)
+        assertEquals(TogetherNumberCategory.SUPER_DIAMOND, TogetherNumberEngine.classify("1111111111").category)
 
-        val goldenAlt = TogetherNumberEngine.classify("1212121212")
-        assertEquals(TogetherNumberCategory.GOLDEN, goldenAlt.category)
+        // DIAMOND (9-of-a-kind, full 10-digit palindrome, alternating 2-digit, mirror half, 8-of-a-kind)
+        val diamondNine = TogetherNumberEngine.classify("7777777778")
+        assertEquals(TogetherNumberCategory.DIAMOND, diamondNine.category)
 
-        val goldenPal = TogetherNumberEngine.classify("1234554321")
-        assertEquals(TogetherNumberCategory.GOLDEN, goldenPal.category)
+        val diamondAlt = TogetherNumberEngine.classify("1212121212")
+        assertEquals(TogetherNumberCategory.DIAMOND, diamondAlt.category)
 
-        // PLATINUM (7–8 matching digits or multiple strong repeated groups)
+        val diamondPal = TogetherNumberEngine.classify("1234554321")
+        assertEquals(TogetherNumberCategory.DIAMOND, diamondPal.category)
+
+        val diamondEight = TogetherNumberEngine.classify("7777777789")
+        assertEquals(TogetherNumberCategory.DIAMOND, diamondEight.category)
+
+        // PLATINUM (strong multi-group patterns / 7 matching digits)
         assertEquals(TogetherNumberCategory.PLATINUM, TogetherNumberEngine.classify("1112223345").category)
+        assertEquals(TogetherNumberCategory.PLATINUM, TogetherNumberEngine.classify("1112223333").category)
         assertEquals(TogetherNumberCategory.PLATINUM, TogetherNumberEngine.classify("1113333987").category)
         assertEquals(TogetherNumberCategory.PLATINUM, TogetherNumberEngine.classify("1122334455").category)
         assertEquals(TogetherNumberCategory.PLATINUM, TogetherNumberEngine.classify("1112224567").category)
-        assertEquals(TogetherNumberCategory.PLATINUM, TogetherNumberEngine.classify("7777777789").category)
 
         // GOLD (5–6 matching digits / strong repeated combinations)
         assertEquals(TogetherNumberCategory.GOLD, TogetherNumberEngine.classify("5555551234").category)
@@ -59,27 +70,61 @@ class TogetherPlatformFeaturesTest {
 
         // Backward-compatible legacy alias mapping
         assertEquals(TogetherNumberCategory.FREE, TogetherNumberCategory.fromNameOrNormal("NORMAL"))
-        assertEquals(TogetherNumberCategory.GOLDEN, TogetherNumberCategory.fromNameOrNormal("DIAMOND"))
+        assertEquals(TogetherNumberCategory.DIAMOND, TogetherNumberCategory.fromNameOrNormal("GOLDEN"))
+        assertEquals(TogetherNumberCategory.SUPER_DIAMOND, TogetherNumberCategory.fromNameOrNormal("SUPER DIAMOND"))
+        assertEquals(TogetherNumberCategory.DIAMOND_PRO_MAX, TogetherNumberCategory.fromNameOrNormal("DIAMOND PRO MAX"))
 
-        // Priority ordering: GOLDEN rank < PLATINUM < GOLD < SILVER < FREE
-        assertTrue(TogetherNumberEngine.classify("9999999999").differenceCount < TogetherNumberEngine.classify("1112223345").differenceCount)
+        // Priority ordering: DIAMOND_PRO_MAX < SUPER_DIAMOND < DIAMOND < PLATINUM < GOLD < SILVER < FREE
+        assertTrue(TogetherNumberEngine.classify("0000000000").differenceCount < TogetherNumberEngine.classify("9999999999").differenceCount)
+        assertTrue(TogetherNumberEngine.classify("9999999999").differenceCount < TogetherNumberEngine.classify("7777777778").differenceCount)
+        assertTrue(TogetherNumberEngine.classify("7777777778").differenceCount < TogetherNumberEngine.classify("1112223345").differenceCount)
         assertTrue(TogetherNumberEngine.classify("1112223345").differenceCount < TogetherNumberEngine.classify("8888812345").differenceCount)
         assertTrue(TogetherNumberEngine.classify("8888812345").differenceCount < TogetherNumberEngine.classify("1123456789").differenceCount)
         assertTrue(TogetherNumberEngine.classify("1123456789").differenceCount < TogetherNumberEngine.classify("9123456780").differenceCount)
 
-        // Invalid numbers rejected
+        // 0000000000 is allowed exclusively for DIAMOND PRO MAX; other leading-zero or short strings are rejected
+        assertTrue(TogetherNumberEngine.isValidTenDigitNumber("0000000000"))
         assertFalse(TogetherNumberEngine.isValidTenDigitNumber("0123456789"))
         assertFalse(TogetherNumberEngine.isValidTenDigitNumber("12345"))
         assertTrue(TogetherNumberEngine.isValidTenDigitNumber("9876543210"))
     }
 
     @Test
-    fun `default USD prices match specification`() {
+    fun `default USD and PKR prices match 7-tier specification`() {
         assertEquals(0.00, TogetherNumberCategory.FREE.defaultPriceUsd, 0.001)
+        assertEquals(0L, TogetherNumberCategory.FREE.defaultPricePkr)
+
         assertEquals(3.62, TogetherNumberCategory.SILVER.defaultPriceUsd, 0.001)
+        assertEquals(1_000L, TogetherNumberCategory.SILVER.defaultPricePkr)
+
         assertEquals(14.46, TogetherNumberCategory.GOLD.defaultPriceUsd, 0.001)
+        assertEquals(4_000L, TogetherNumberCategory.GOLD.defaultPricePkr)
+
         assertEquals(54.23, TogetherNumberCategory.PLATINUM.defaultPriceUsd, 0.001)
-        assertEquals(180.77, TogetherNumberCategory.GOLDEN.defaultPriceUsd, 0.001)
+        assertEquals(15_000L, TogetherNumberCategory.PLATINUM.defaultPricePkr)
+
+        assertEquals(180.77, TogetherNumberCategory.DIAMOND.defaultPriceUsd, 0.001)
+        assertEquals(50_000L, TogetherNumberCategory.DIAMOND.defaultPricePkr)
+
+        assertEquals(540.00, TogetherNumberCategory.SUPER_DIAMOND.defaultPriceUsd, 0.001)
+        assertEquals(150_000L, TogetherNumberCategory.SUPER_DIAMOND.defaultPricePkr)
+
+        assertEquals(1_800.00, TogetherNumberCategory.DIAMOND_PRO_MAX.defaultPriceUsd, 0.001)
+        assertEquals(500_000L, TogetherNumberCategory.DIAMOND_PRO_MAX.defaultPricePkr)
+    }
+
+    @Test
+    fun `country codes format and parse international qualified numbers without collisions`() {
+        val pkFormatted = com.example.core.CountryCodes.formatQualified("PK", "+92", "1112223333")
+        val ukFormatted = com.example.core.CountryCodes.formatQualified("GB", "+44", "1112223333")
+        assertEquals("PK +92 | 1112223333", pkFormatted)
+        assertEquals("UK +44 | 1112223333", ukFormatted)
+
+        val pkParsed = com.example.core.CountryCodes.parseQualifiedInput(pkFormatted)
+        val ukParsed = com.example.core.CountryCodes.parseQualifiedInput(ukFormatted)
+        assertEquals("PK_1112223333", pkParsed?.registryKey)
+        assertEquals("GB_1112223333", ukParsed?.registryKey)
+        assertEquals("GB", ukParsed?.countryIso)
     }
 
     @Test

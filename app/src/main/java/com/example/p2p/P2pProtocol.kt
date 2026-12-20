@@ -17,7 +17,9 @@ data class PeerIdentityCard(
     val lanPort: Int = 0,
     val online: Boolean = true,
     val togetherNumber: String = "",
-    val togetherNumberCategory: String = "NORMAL",
+    val togetherNumberCategory: String = "FREE",
+    val togetherCountryIso: String = "PK",
+    val togetherCountryDialCode: String = "+92",
     val timestampMs: Long = System.currentTimeMillis()
 ) {
     fun toJsonString(): String = JSONObject().apply {
@@ -34,6 +36,8 @@ data class PeerIdentityCard(
         put("online", online)
         put("togetherNumber", togetherNumber)
         put("togetherNumberCategory", togetherNumberCategory)
+        put("togetherCountryIso", togetherCountryIso)
+        put("togetherCountryDialCode", togetherCountryDialCode)
         put("timestampMs", timestampMs)
     }.toString()
 
@@ -51,6 +55,8 @@ data class PeerIdentityCard(
         .appendQueryParameter("port", lanPort.toString())
         .appendQueryParameter("tn", togetherNumber)
         .appendQueryParameter("tnc", togetherNumberCategory)
+        .appendQueryParameter("tci", togetherCountryIso)
+        .appendQueryParameter("tcd", togetherCountryDialCode)
         .build()
         .toString()
 
@@ -73,7 +79,9 @@ data class PeerIdentityCard(
                 lanPort = obj.optInt("lanPort", 0),
                 online = obj.optBoolean("online", true),
                 togetherNumber = obj.optString("togetherNumber", ""),
-                togetherNumberCategory = obj.optString("togetherNumberCategory", "NORMAL"),
+                togetherNumberCategory = obj.optString("togetherNumberCategory", "FREE"),
+                togetherCountryIso = obj.optString("togetherCountryIso", "PK").ifBlank { "PK" },
+                togetherCountryDialCode = obj.optString("togetherCountryDialCode", "+92").ifBlank { "+92" },
                 timestampMs = obj.optLong("timestampMs", System.currentTimeMillis())
             )
         } catch (_: Exception) {
@@ -101,7 +109,77 @@ data class PeerIdentityCard(
                     lanPort = uri.getQueryParameter("port")?.toIntOrNull() ?: 0,
                     online = true,
                     togetherNumber = uri.getQueryParameter("tn").orEmpty(),
-                    togetherNumberCategory = uri.getQueryParameter("tnc")?.ifBlank { "NORMAL" } ?: "NORMAL"
+                    togetherNumberCategory = uri.getQueryParameter("tnc")?.ifBlank { "FREE" } ?: "FREE",
+                    togetherCountryIso = uri.getQueryParameter("tci")?.ifBlank { "PK" } ?: "PK",
+                    togetherCountryDialCode = uri.getQueryParameter("tcd")?.ifBlank { "+92" } ?: "+92"
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}
+
+/**
+ * Public-only Business QR identity payload (Section 40).
+ * Strictly excludes authentication tokens, passwords, or private credentials.
+ */
+data class BusinessQrCard(
+    val ownerUid: String,
+    val companyName: String,
+    val category: String = "",
+    val togetherNumber: String = "",
+    val countryIso: String = "PK",
+    val verifiedBadge: Boolean = false
+) {
+    fun toQrUri(): String = Uri.Builder()
+        .scheme("together")
+        .authority("business")
+        .appendQueryParameter("uid", ownerUid)
+        .appendQueryParameter("n", companyName)
+        .appendQueryParameter("cat", category)
+        .appendQueryParameter("tn", togetherNumber)
+        .appendQueryParameter("tci", countryIso)
+        .appendQueryParameter("v", if (verifiedBadge) "1" else "0")
+        .build()
+        .toString()
+
+    companion object {
+        fun fromQrString(raw: String): BusinessQrCard? {
+            val trimmed = raw.trim()
+            if (trimmed.isBlank()) return null
+            if (trimmed.startsWith("{")) {
+                return try {
+                    val obj = JSONObject(trimmed)
+                    if (obj.optString("type") != "business") return null
+                    val ownerUid = obj.optString("uid").ifBlank { obj.optString("ownerUid") }
+                    val name = obj.optString("companyName").ifBlank { obj.optString("n") }
+                    if (ownerUid.isBlank() || name.isBlank()) null
+                    else BusinessQrCard(
+                        ownerUid = ownerUid,
+                        companyName = name,
+                        category = obj.optString("category", obj.optString("cat", "")),
+                        togetherNumber = obj.optString("togetherNumber", obj.optString("tn", "")),
+                        countryIso = obj.optString("countryIso", obj.optString("tci", "PK")).ifBlank { "PK" },
+                        verifiedBadge = obj.optBoolean("verifiedBadge", false)
+                    )
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            return try {
+                val uri = Uri.parse(trimmed)
+                if (uri.scheme != "together" || uri.host != "business") return null
+                val ownerUid = uri.getQueryParameter("uid").orEmpty()
+                val companyName = uri.getQueryParameter("n").orEmpty()
+                if (ownerUid.isBlank() || companyName.isBlank()) null
+                else BusinessQrCard(
+                    ownerUid = ownerUid,
+                    companyName = companyName,
+                    category = uri.getQueryParameter("cat").orEmpty(),
+                    togetherNumber = uri.getQueryParameter("tn").orEmpty(),
+                    countryIso = uri.getQueryParameter("tci")?.ifBlank { "PK" } ?: "PK",
+                    verifiedBadge = uri.getQueryParameter("v") == "1"
                 )
             } catch (_: Exception) {
                 null
@@ -141,6 +219,12 @@ object P2pPacketTypes {
     const val STATUS_POST = "STATUS_POST"
     const val STATUS_VIEW = "STATUS_VIEW"
     const val STATUS_REACT = "STATUS_REACT"
+    const val FRIEND_REQUEST = "FRIEND_REQUEST"
+    const val FRIEND_ACCEPT = "FRIEND_ACCEPT"
+    const val FRIEND_REJECT = "FRIEND_REJECT"
+    const val FRIEND_REMOVE = "FRIEND_REMOVE"
+    const val WATCH_INVITE = "WATCH_INVITE"
+    const val WATCH_END = "WATCH_END"
 }
 
 data class P2pEnvelope(

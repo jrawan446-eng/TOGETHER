@@ -86,7 +86,9 @@ class TogetherNumberSearchTest {
         assertTrue(TogetherNumberCategory.SILVER in categories)
         assertTrue(TogetherNumberCategory.GOLD in categories)
         assertTrue(TogetherNumberCategory.PLATINUM in categories)
-        assertTrue(TogetherNumberCategory.GOLDEN in categories)
+        assertTrue(TogetherNumberCategory.DIAMOND in categories)
+        assertTrue(TogetherNumberCategory.SUPER_DIAMOND in categories)
+        assertTrue(TogetherNumberCategory.DIAMOND_PRO_MAX in categories)
     }
 
     @Test
@@ -117,13 +119,13 @@ class TogetherNumberSearchTest {
         assertTrue(under20.all { it.priceUsd in 0.01..19.99 })
         assertTrue(under20.zipWithNext().all { (a, b) -> a.priceUsd <= b.priceUsd })
 
-        // Sort highest price puts Golden first
+        // Sort highest price puts DIAMOND PRO MAX (0000000000) first
         val desc = numberRepo.searchNumbers(
             rawQuery = "",
             tierFilter = NumberTierFilter.PAID,
             sortOption = NumberSortOption.PRICE_DESC
         ).first()
-        assertEquals("GOLDEN", desc.first().category)
+        assertEquals("DIAMOND_PRO_MAX", desc.first().category)
 
         // Sort by pattern puts lowest differenceCount (rarest) first
         val pattern = numberRepo.searchNumbers(
@@ -147,13 +149,16 @@ class TogetherNumberSearchTest {
         ).getOrThrow()
         assertEquals("1234567890", userA.togetherNumber)
 
-        // Free number must disappear from available-only search immediately
-        val remainingFree = numberRepo.searchNumbers(
+        // Free number must disappear from PK available-only search immediately while remaining available in UK (GB)
+        val remainingPkFree = numberRepo.searchNumbers(
             rawQuery = "1234567890",
             tierFilter = NumberTierFilter.FREE,
             onlyAvailable = true
-        ).first()
-        assertTrue(remainingFree.isEmpty())
+        ).first().filter { it.countryIso == "PK" }
+        assertTrue(remainingPkFree.isEmpty())
+
+        val ukStillAvailable = numberRepo.checkLiveAvailability("1234567890", countryIso = "GB")
+        assertTrue(ukStillAvailable.available)
 
         // Register user B attempting to claim the same Free number must fail
         val dupFree = authRepo.completeGoogleRegistration(
@@ -205,15 +210,18 @@ class TogetherNumberSearchTest {
                     pricingConfigs = pricing,
                     myOrders = emptyList(),
                     onBack = {},
-                    onCheckAvailability = { raw ->
+                    onCheckAvailability = { raw, iso ->
                         NumberAvailabilityResult(
                             number = raw,
+                            countryIso = iso,
+                            countryDialCode = com.example.core.CountryCodes.findByIso(iso)?.dialCode ?: "+92",
                             valid = true,
                             available = true,
-                            category = TogetherNumberCategory.GOLDEN,
-                            differenceCount = 0,
-                            patternLabel = "Royal Solid",
-                            priceUsd = 180.77,
+                            category = TogetherNumberCategory.SUPER_DIAMOND,
+                            differenceCount = 1,
+                            patternLabel = "Super Diamond (All 10 Identical)",
+                            priceUsd = 540.00,
+                            pricePkr = 150_000L,
                             isFree = false,
                             status = "AVAILABLE",
                             message = "Available"
@@ -225,8 +233,8 @@ class TogetherNumberSearchTest {
         }
 
         composeRule.onNodeWithTag("marketplace_check_input").performTextInput("9999")
-        composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("marketplace_buy_9999999999"))
-        composeRule.onNodeWithTag("marketplace_buy_9999999999").assertIsDisplayed()
+        composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("marketplace_buy_PK_9999999999"))
+        composeRule.onNodeWithTag("marketplace_buy_PK_9999999999").assertIsDisplayed()
         composeRule.onNode(hasScrollToIndexAction()).performScrollToIndex(1)
         composeRule.onNodeWithTag("marketplace_search_clear").performClick()
 
@@ -235,9 +243,38 @@ class TogetherNumberSearchTest {
         composeRule.onNodeWithTag("marketplace_tier_FREE").performClick()
         composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("marketplace_check_input"))
         composeRule.onNodeWithTag("marketplace_check_input").performTextInput("12345")
-        composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("marketplace_buy_1234567890"))
-        composeRule.onNodeWithTag("marketplace_buy_1234567890").assertIsDisplayed()
+        composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("marketplace_buy_PK_1234567890"))
+        composeRule.onNodeWithTag("marketplace_buy_PK_1234567890").assertIsDisplayed()
         composeRule.onAllNodesWithText("FREE", substring = false).onFirst().assertIsDisplayed()
+    }
+
+    @Test
+    fun sameTenDigitsCoexistIndependentlyAcrossCountries() = runBlocking {
+        val pkUser = authRepo.completeGoogleRegistration(
+            googleIdentity = GoogleAuthIdentity("sub_pk", "pk@gmail.com", "PK User"),
+            displayName = "PK User",
+            username = "pk_user",
+            password = "password123",
+            selectedTogetherNumber = "1234567890",
+            selectedCategory = TogetherNumberCategory.FREE,
+            selectedCountryIso = "PK"
+        ).getOrThrow()
+
+        val ukUser = authRepo.completeGoogleRegistration(
+            googleIdentity = GoogleAuthIdentity("sub_uk", "uk@gmail.com", "UK User"),
+            displayName = "UK User",
+            username = "uk_user",
+            password = "password123",
+            selectedTogetherNumber = "1234567890",
+            selectedCategory = TogetherNumberCategory.FREE,
+            selectedCountryIso = "GB"
+        ).getOrThrow()
+
+        assertEquals("PK_1234567890", pkUser.togetherQualifiedNumber)
+        assertEquals("GB_1234567890", ukUser.togetherQualifiedNumber)
+        assertFalse(numberRepo.checkLiveAvailability("1234567890", "PK").available)
+        assertFalse(numberRepo.checkLiveAvailability("1234567890", "GB").available)
+        assertTrue(numberRepo.checkLiveAvailability("1234567890", "US").available)
     }
 
     @Test
@@ -245,20 +282,26 @@ class TogetherNumberSearchTest {
         // Seed a wrongly categorized row marked SOLD to owner "uid_test"
         db.numberMarketplaceDao().upsert(
             com.example.data.local.NumberMarketplaceEntity(
+                qualifiedId = "PK_1112223345",
                 number = "1112223345",
+                countryIso = "PK",
+                countryDialCode = "+92",
+                qualifiedDisplay = "PK +92 | 1112223345",
                 category = "SILVER",
                 differenceCount = 7,
                 patternLabel = "Old Wrong Label",
                 priceUsd = 3.62,
+                pricePkr = 1_000L,
                 status = "SOLD",
                 ownerUid = "uid_test"
             )
         )
         numberRepo.reclassifyExistingCatalog()
-        val updated = db.numberMarketplaceDao().getListing("1112223345")
+        val updated = db.numberMarketplaceDao().getListingByQualifiedId("PK_1112223345")
         assertNotNull(updated)
         assertEquals("PLATINUM", updated!!.category)
         assertEquals(54.23, updated.priceUsd, 0.001)
+        assertEquals(15_000L, updated.pricePkr)
         assertEquals("SOLD", updated.status)
         assertEquals("uid_test", updated.ownerUid)
     }

@@ -78,12 +78,14 @@ class P2pNetworkMonitor(
     }
 
     init {
-        try {
-            connectivityManager.registerDefaultNetworkCallback(callback)
-            refreshNetworkState(connectivityManager.activeNetwork)
-        } catch (_: Exception) {
+        scope.launch {
+            try {
+                connectivityManager.registerDefaultNetworkCallback(callback)
+                refreshNetworkState(connectivityManager.activeNetwork)
+            } catch (_: Exception) {
+            }
+            refreshQuotaSummary()
         }
-        scope.launch { refreshQuotaSummary() }
     }
 
     private fun refreshNetworkState(network: Network?, capsOverride: NetworkCapabilities? = null) {

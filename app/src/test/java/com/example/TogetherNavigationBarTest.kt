@@ -23,7 +23,7 @@ class TogetherNavigationBarTest {
     val composeRule = createComposeRule()
 
     @Test
-    fun `bottom bar displays 5 ordered items Chat Calls TOGETHER Work Stream without AI tab`() {
+    fun `bottom bar displays 5 ordered items Call Chat TOGETHER Status Business without AI tab`() {
         var selected = TogetherTab.CHAT
         composeRule.setContent {
             TogetherTheme(darkTheme = true) {
@@ -36,34 +36,34 @@ class TogetherNavigationBarTest {
 
         assertEquals(
             listOf(
-                TogetherTab.CHAT,
                 TogetherTab.CALLS,
+                TogetherTab.CHAT,
                 TogetherTab.TOGETHER,
-                TogetherTab.WORK,
-                TogetherTab.STREAM
+                TogetherTab.STATUS,
+                TogetherTab.WORK
             ),
             TogetherTab.entries
         )
 
-        composeRule.onNodeWithTag("nav_chat").assertIsDisplayed()
         composeRule.onNodeWithTag("nav_calls").assertIsDisplayed()
+        composeRule.onNodeWithTag("nav_chat").assertIsDisplayed()
         composeRule.onNodeWithTag("nav_together").assertIsDisplayed()
+        composeRule.onNodeWithTag("nav_status").assertIsDisplayed()
         composeRule.onNodeWithTag("nav_work").assertIsDisplayed()
-        composeRule.onNodeWithTag("nav_stream").assertIsDisplayed()
 
+        composeRule.onNodeWithText("Call").assertIsDisplayed()
         composeRule.onNodeWithText("Chat").assertIsDisplayed()
-        composeRule.onNodeWithText("Calls").assertIsDisplayed()
         composeRule.onNodeWithText("TOGETHER").assertIsDisplayed()
-        composeRule.onNodeWithText("Work").assertIsDisplayed()
-        composeRule.onNodeWithText("Stream").assertIsDisplayed()
+        composeRule.onNodeWithText("Status").assertIsDisplayed()
+        composeRule.onNodeWithText("Business").assertIsDisplayed()
 
         composeRule.onNodeWithTag("nav_together").performClick()
         assertEquals(TogetherTab.TOGETHER, selected)
 
+        composeRule.onNodeWithTag("nav_status").performClick()
+        assertEquals(TogetherTab.STATUS, selected)
+
         composeRule.onNodeWithTag("nav_work").performClick()
         assertEquals(TogetherTab.WORK, selected)
-
-        composeRule.onNodeWithTag("nav_stream").performClick()
-        assertEquals(TogetherTab.STREAM, selected)
     }
 }

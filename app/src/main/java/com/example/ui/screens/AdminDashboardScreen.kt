@@ -244,7 +244,7 @@ fun AdminDashboardScreen(
                             }
                         }
                     }
-                    items(listings, key = { it.number }) { item ->
+                    items(listings, key = { it.qualifiedId }) { item ->
                         GlassCard {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(modifier = Modifier.weight(1f)) {

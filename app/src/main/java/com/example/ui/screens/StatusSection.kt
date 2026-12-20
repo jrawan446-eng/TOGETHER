@@ -812,6 +812,7 @@ fun UploadStatusDialog(
     isUploading: Boolean = false,
     uploadError: String? = null,
     onPost: (
+        idempotencyKey: String,
         caption: String,
         mediaType: String,
         imageBase64: String,
@@ -825,6 +826,7 @@ fun UploadStatusDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val idempotencyKey = remember { "st_${java.util.UUID.randomUUID().toString().replace("-", "").take(14)}" }
     var mediaMode by remember(initialMediaMode) { mutableStateOf(initialMediaMode) }
     var caption by remember { mutableStateOf("") }
     var bgColorHex by remember { mutableStateOf(STATUS_BG_COLORS.first()) }
@@ -1116,6 +1118,21 @@ fun UploadStatusDialog(
                     }
                 }
 
+                if (isUploading) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        androidx.compose.material3.LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("status_upload_progress")
+                        )
+                        Text(
+                            text = "Uploading status securely...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AquaTeal
+                        )
+                    }
+                }
+
                 val displayError = uploadError ?: errorMsg
                 if (!displayError.isNullOrBlank()) {
                     Text(displayError, style = MaterialTheme.typography.bodySmall, color = CoralRose)
@@ -1142,6 +1159,7 @@ fun UploadStatusDialog(
                         else -> "TEXT"
                     }
                     onPost(
+                        idempotencyKey,
                         caption,
                         resolvedType,
                         encodedImage,

@@ -133,23 +133,33 @@ class PlatformViewModel(
 
     // --- Together Number Marketplace (Req 5–8) ---
 
-    suspend fun checkNumberAvailabilityDetailed(raw: String): com.example.data.NumberAvailabilityResult =
-        engine.numberRepository.checkLiveAvailability(raw)
+    suspend fun checkNumberAvailabilityDetailed(raw: String, countryIso: String = "PK"): com.example.data.NumberAvailabilityResult =
+        engine.numberRepository.checkLiveAvailability(raw, countryIso)
 
-    suspend fun checkNumberAvailability(raw: String): String =
-        engine.numberRepository.checkLiveAvailability(raw).message
+    suspend fun checkNumberAvailability(raw: String, countryIso: String = "PK"): String =
+        engine.numberRepository.checkLiveAvailability(raw, countryIso).message
 
-    fun refreshNumberCatalog() {
+    fun ensureCountryCatalog(countryIso: String) {
         viewModelScope.launch {
-            engine.numberRepository.refreshRemoteCatalogStatuses()
+            engine.numberRepository.ensureCountryCatalog(countryIso)
+            engine.numberRepository.refreshRemoteCatalogStatuses(countryIso)
         }
     }
 
-    fun claimFreeNormalNumber(number: String) {
+    fun refreshNumberCatalog(countryIso: String? = null) {
         viewModelScope.launch {
-            engine.numberRepository.claimFreeNormalNumber(currentUserId, number)
+            if (!countryIso.isNullOrBlank()) {
+                engine.numberRepository.ensureCountryCatalog(countryIso)
+            }
+            engine.numberRepository.refreshRemoteCatalogStatuses(countryIso)
+        }
+    }
+
+    fun claimFreeNormalNumber(number: String, countryIso: String = "PK") {
+        viewModelScope.launch {
+            engine.numberRepository.claimFreeNormalNumber(currentUserId, number, countryIso)
                 .onSuccess { claimed ->
-                    _platformMessage.value = "Free Together Number ${TogetherNumberEngine.formatDisplay(claimed.number)} claimed."
+                    _platformMessage.value = "Free Together Number ${claimed.qualifiedDisplay.ifBlank { TogetherNumberEngine.formatDisplay(claimed.number) }} claimed."
                 }
                 .onFailure { err ->
                     _platformMessage.value = err.localizedMessage ?: "Could not claim this number."
@@ -159,13 +169,13 @@ class PlatformViewModel(
 
     /**
      * Submits a purchase order strictly in PENDING_VERIFICATION state using atomic reservation
-     * so two users cannot claim or purchase the same number.
+     * so two users cannot claim or purchase the same country-qualified number.
      */
     fun createNumberPurchaseOrder(item: NumberMarketplaceEntity) {
         viewModelScope.launch {
-            engine.numberRepository.submitPremiumPurchaseOrder(currentUserId, item.number)
+            engine.numberRepository.submitPremiumPurchaseOrder(currentUserId, item.number, item.countryIso)
                 .onSuccess { order ->
-                    _platformMessage.value = "Order ${order.orderId} created (${TogetherNumberEngine.formatUsd(order.priceUsd)} USD • Pending Backend Verification)."
+                    _platformMessage.value = "Order ${order.orderId} reserved (${TogetherNumberEngine.formatPkr(order.pricePkr)} / ${TogetherNumberEngine.formatUsd(order.priceUsd)} USD • Pending Backend Verification)."
                 }
                 .onFailure { err ->
                     _platformMessage.value = err.localizedMessage ?: "This number is no longer available."
@@ -448,34 +458,43 @@ class PlatformViewModel(
     // --- Admin Management (Req 26) ---
     // Note: Production mutations require Firebase Custom Claim request.auth.token.admin == true in firestore.rules.
 
-    fun adminAddPremiumNumber(rawNumber: String, overridePriceUsd: Double?) {
+    fun adminAddPremiumNumber(rawNumber: String, overridePriceUsd: Double?, countryIso: String = "PK") {
         viewModelScope.launch {
             val digits = TogetherNumberEngine.normalizeDigits(rawNumber)
             if (!TogetherNumberEngine.isValidTenDigitNumber(digits)) {
-                _platformMessage.value = "Enter a valid 10-digit number (not starting with 0)."
+                _platformMessage.value = "Enter a valid 10-digit number (0000000000 is reserved for DIAMOND PRO MAX)."
                 return@launch
             }
+            val country = com.example.core.CountryCodes.findByIso(countryIso) ?: com.example.core.CountryCodes.defaultCountry
             val cls = TogetherNumberEngine.classify(digits, forcePremiumTier = true)
-            val price = overridePriceUsd?.takeIf { it > 0.0 }
-                ?: engine.numberMarketplaceDao.getPricing(cls.category.name)?.priceUsd
-                ?: cls.defaultPriceUsd
+            val cfg = engine.numberMarketplaceDao.getPricing(cls.category.name)
+            val priceUsd = overridePriceUsd?.takeIf { it > 0.0 } ?: cfg?.priceUsd ?: cls.defaultPriceUsd
+            val pricePkr = cfg?.pricePkr?.takeIf { it > 0L } ?: cls.defaultPricePkr
+            val qId = com.example.core.CountryCodes.buildRegistryKey(country.iso, digits)
+            val formatted = com.example.core.CountryCodes.formatQualified(country.iso, country.dialCode, digits)
             engine.numberMarketplaceDao.upsert(
                 NumberMarketplaceEntity(
+                    qualifiedId = qId,
                     number = digits,
+                    countryIso = country.iso,
+                    countryDialCode = country.dialCode,
+                    qualifiedDisplay = formatted,
                     category = cls.category.name,
                     differenceCount = cls.differenceCount,
                     patternLabel = cls.patternLabel,
-                    priceUsd = price,
+                    priceUsd = priceUsd,
+                    pricePkr = pricePkr,
                     status = "AVAILABLE",
                     updatedAtMs = System.currentTimeMillis()
                 )
             )
-            _platformMessage.value = "Listed $digits as ${cls.category.displayName} (${TogetherNumberEngine.formatUsd(price)})."
+            _platformMessage.value = "Listed $formatted as ${cls.category.displayName} (${TogetherNumberEngine.formatPkr(pricePkr)})."
         }
     }
 
     fun adminRemovePremiumNumber(number: String) {
         viewModelScope.launch {
+            engine.numberMarketplaceDao.deleteByQualifiedId(number)
             engine.numberMarketplaceDao.deleteByNumber(number)
             _platformMessage.value = "Removed $number from marketplace."
         }
@@ -491,6 +510,7 @@ class PlatformViewModel(
                 PricingConfigEntity(
                     category = category.name,
                     priceUsd = priceUsd,
+                    pricePkr = category.defaultPricePkr,
                     updatedBy = currentUserId,
                     updatedAtMs = System.currentTimeMillis()
                 )

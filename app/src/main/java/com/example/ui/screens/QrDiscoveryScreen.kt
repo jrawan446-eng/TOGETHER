@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -86,6 +87,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.core.KeystoreCryptoManager
+import com.example.p2p.BusinessQrCard
 import com.example.p2p.PeerIdentityCard
 import com.example.ui.components.GlassCard
 import com.example.ui.components.PresenceAvatar
@@ -102,15 +104,19 @@ import java.util.concurrent.Executors
 @Composable
 fun QrDiscoveryScreen(
     myCard: PeerIdentityCard?,
+    myBusinessCard: BusinessQrCard? = null,
     onBack: () -> Unit,
-    onImportPeer: (PeerIdentityCard, openChat: Boolean) -> Unit
+    onImportPeer: (PeerIdentityCard, openChat: Boolean) -> Unit,
+    onOpenBusiness: (BusinessQrCard, openChat: Boolean) -> Unit = { _, _ -> }
 ) {
     BackHandler(onBack = onBack)
 
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var showScanner by remember { mutableStateOf(false) }
+    var showBusinessQr by remember { mutableStateOf(false) }
     var scannedCard by remember { mutableStateOf<PeerIdentityCard?>(null) }
+    var scannedBusiness by remember { mutableStateOf<BusinessQrCard?>(null) }
     var manualUriInput by remember { mutableStateOf("") }
     var scanFeedback by remember { mutableStateOf<String?>(null) }
     var isErrorFeedback by remember { mutableStateOf(false) }
@@ -142,17 +148,28 @@ fun QrDiscoveryScreen(
             scanner.process(image)
                 .addOnSuccessListener { barcodes ->
                     val raw = barcodes.firstOrNull()?.rawValue.orEmpty()
-                    val parsed = if (raw.isNotBlank()) PeerIdentityCard.fromQrString(raw) else null
-                    if (parsed != null) {
-                        scannedCard = parsed
-                        isErrorFeedback = false
-                        scanFeedback = "Verified peer identity from image: @${parsed.username}"
-                    } else {
-                        isErrorFeedback = true
-                        scanFeedback = if (raw.isBlank()) {
-                            "No QR code found in the selected image."
-                        } else {
-                            "Selected QR code is not a TOGETHER peer card."
+                    val parsedPeer = if (raw.isNotBlank()) PeerIdentityCard.fromQrString(raw) else null
+                    val parsedBiz = if (raw.isNotBlank() && parsedPeer == null) BusinessQrCard.fromQrString(raw) else null
+                    when {
+                        parsedPeer != null -> {
+                            scannedCard = parsedPeer
+                            scannedBusiness = null
+                            isErrorFeedback = false
+                            scanFeedback = "Resolved peer identity: @${parsedPeer.username}"
+                        }
+                        parsedBiz != null -> {
+                            scannedBusiness = parsedBiz
+                            scannedCard = null
+                            isErrorFeedback = false
+                            scanFeedback = "Resolved business profile: ${parsedBiz.companyName}"
+                        }
+                        else -> {
+                            isErrorFeedback = true
+                            scanFeedback = if (raw.isBlank()) {
+                                "No QR code found in the selected image."
+                            } else {
+                                "Selected QR code is not a TOGETHER peer or business card."
+                            }
                         }
                     }
                 }
@@ -227,7 +244,102 @@ fun QrDiscoveryScreen(
             }
 
             if (!showScanner) {
-                if (myCard == null) {
+                if (myBusinessCard != null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = !showBusinessQr,
+                            onClick = { showBusinessQr = false },
+                            label = { Text("Personal QR") },
+                            modifier = Modifier.testTag("qr_mode_personal")
+                        )
+                        FilterChip(
+                            selected = showBusinessQr,
+                            onClick = { showBusinessQr = true },
+                            label = { Text("Business QR") },
+                            modifier = Modifier.testTag("qr_mode_business")
+                        )
+                    }
+                }
+                if (showBusinessQr && myBusinessCard != null) {
+                    val bizUri = remember(myBusinessCard) { myBusinessCard.toQrUri() }
+                    val bizBitmap = remember(bizUri) { generateQrBitmap(bizUri, 640) }
+                    GlassCard(accentBorder = AquaTeal.copy(alpha = 0.6f)) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            PresenceAvatar(myBusinessCard.companyName, "#0D9488", true, 56.dp)
+                            Text(
+                                text = myBusinessCard.companyName,
+                                style = MaterialTheme.typography.titleLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = buildString {
+                                    if (myBusinessCard.category.isNotBlank()) append("${myBusinessCard.category} • ")
+                                    append("#${myBusinessCard.togetherNumber.ifBlank { myBusinessCard.ownerUid }}")
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AquaTeal
+                            )
+                            if (bizBitmap != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = Color.White,
+                                    modifier = Modifier.padding(vertical = 6.dp)
+                                ) {
+                                    Image(
+                                        bitmap = bizBitmap.asImageBitmap(),
+                                        contentDescription = "Your TOGETHER business QR code",
+                                        modifier = Modifier
+                                            .size(230.dp)
+                                            .padding(12.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "Public business card only • No private tokens included",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(bizUri))
+                                        isErrorFeedback = false
+                                        scanFeedback = "Copied your Business QR link to clipboard."
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                                ) {
+                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Copy Link", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                Button(
+                                    onClick = {
+                                        val intent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_TEXT, bizUri)
+                                        }
+                                        context.startActivity(Intent.createChooser(intent, "Share Business QR"))
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                                ) {
+                                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Share", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                } else if (myCard == null) {
                     Text("Loading your identity card...", style = MaterialTheme.typography.bodyMedium)
                 } else {
                     val qrUri = remember(myCard) { myCard.toQrUri() }
@@ -341,14 +453,25 @@ fun QrDiscoveryScreen(
                                 QrCameraScannerView(
                                     torchEnabled = torchEnabled,
                                     onQrDetected = { raw ->
-                                        val parsed = PeerIdentityCard.fromQrString(raw)
-                                        if (parsed != null) {
-                                            scannedCard = parsed
-                                            isErrorFeedback = false
-                                            scanFeedback = "Verified peer identity: @${parsed.username}"
-                                        } else {
-                                            isErrorFeedback = true
-                                            scanFeedback = "Scanned QR is not a TOGETHER peer card."
+                                        val parsedPeer = PeerIdentityCard.fromQrString(raw)
+                                        val parsedBiz = if (parsedPeer == null) BusinessQrCard.fromQrString(raw) else null
+                                        when {
+                                            parsedPeer != null -> {
+                                                scannedCard = parsedPeer
+                                                scannedBusiness = null
+                                                isErrorFeedback = false
+                                                scanFeedback = "Verified peer identity: @${parsedPeer.username}"
+                                            }
+                                            parsedBiz != null -> {
+                                                scannedBusiness = parsedBiz
+                                                scannedCard = null
+                                                isErrorFeedback = false
+                                                scanFeedback = "Verified business profile: ${parsedBiz.companyName}"
+                                            }
+                                            else -> {
+                                                isErrorFeedback = true
+                                                scanFeedback = "Scanned QR is not a TOGETHER peer or business card."
+                                            }
                                         }
                                     },
                                     modifier = Modifier.fillMaxSize()
@@ -437,11 +560,11 @@ fun QrDiscoveryScreen(
                 // Paste fallback for testing across devices without camera or via clipboard
                 GlassCard {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Or Import from Copied Peer Link", style = MaterialTheme.typography.titleSmall)
+                        Text("Or Import from Copied Link", style = MaterialTheme.typography.titleSmall)
                         OutlinedTextField(
                             value = manualUriInput,
                             onValueChange = { manualUriInput = it },
-                            placeholder = { Text("together://peer?uid=... or JSON") },
+                            placeholder = { Text("together://peer?... or together://business?...") },
                             singleLine = true,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -449,21 +572,33 @@ fun QrDiscoveryScreen(
                         )
                         Button(
                             onClick = {
-                                val parsed = PeerIdentityCard.fromQrString(manualUriInput)
-                                if (parsed != null) {
-                                    scannedCard = parsed
-                                    isErrorFeedback = false
-                                    scanFeedback = "Loaded peer @${parsed.username}"
-                                } else {
-                                    isErrorFeedback = true
-                                    scanFeedback = "Invalid TOGETHER peer link or QR payload."
+                                val parsedPeer = PeerIdentityCard.fromQrString(manualUriInput)
+                                val parsedBiz = if (parsedPeer == null) BusinessQrCard.fromQrString(manualUriInput) else null
+                                when {
+                                    parsedPeer != null -> {
+                                        scannedCard = parsedPeer
+                                        scannedBusiness = null
+                                        isErrorFeedback = false
+                                        scanFeedback = "Loaded peer @${parsedPeer.username}"
+                                    }
+                                    parsedBiz != null -> {
+                                        scannedBusiness = parsedBiz
+                                        scannedCard = null
+                                        isErrorFeedback = false
+                                        scanFeedback = "Loaded business ${parsedBiz.companyName}"
+                                    }
+                                    else -> {
+                                        isErrorFeedback = true
+                                        scanFeedback = "Invalid TOGETHER peer or business QR link."
+                                    }
                                 }
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
+                                .testTag("qr_manual_import_button")
                         ) {
-                            Text("Import Peer Identity")
+                            Text("Resolve Identity")
                         }
                     }
                 }
@@ -535,6 +670,62 @@ fun QrDiscoveryScreen(
                             Icon(Icons.Default.Chat, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Start Chat", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+
+            scannedBusiness?.let { biz ->
+                GlassCard(accentBorder = AquaTeal) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        PresenceAvatar(biz.companyName, "#0D9488", true, 48.dp)
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = biz.companyName,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = buildString {
+                                    if (biz.category.isNotBlank()) append("${biz.category} • ")
+                                    append("#${biz.togetherNumber.ifBlank { biz.ownerUid }}")
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AquaTeal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (biz.verifiedBadge) "Verified Business Profile" else "Public Business Profile",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = EmeraldLive
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(
+                            onClick = { onOpenBusiness(biz, false) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("qr_open_business_storefront")
+                        ) {
+                            Text("View Business", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Button(
+                            onClick = { onOpenBusiness(biz, true) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("qr_message_business_button")
+                        ) {
+                            Icon(Icons.Default.Chat, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Message", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }

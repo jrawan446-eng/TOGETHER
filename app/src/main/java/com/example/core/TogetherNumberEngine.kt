@@ -1,48 +1,63 @@
 package com.example.core
 
 import java.security.SecureRandom
+import java.text.NumberFormat
+import java.util.Locale
 import kotlin.math.roundToLong
 
 /**
- * Deterministic pattern-scoring classification tiers for the 10-digit Together Number system.
+ * Deterministic 7-tier pattern-scoring classification hierarchy for 10-digit Together Numbers.
  *
- * Strict priority order:
- *   GOLDEN -> PLATINUM -> GOLD -> SILVER -> FREE
+ * Ascending rarity order:
+ *   FREE -> SILVER -> GOLD -> PLATINUM -> DIAMOND -> SUPER_DIAMOND -> DIAMOND_PRO_MAX
  *
- * Classification rules (evaluated strictly in descending priority order):
- *   - GOLDEN   : 9–10 matching/repeated digits with full-number structure (solid digit, 9-of-a-kind,
- *                full 10-digit palindrome, or full 2-digit alternating pattern like 1212121212).
- *   - PLATINUM : 7–8 matching digits OR multiple strong repeated groups (e.g. 1112223345,
- *                1113333987, 1122334455, dual triples like 1112224567, 7–8 of one digit).
- *   - GOLD     : 5–6 matching digits OR strong repeated combinations (e.g. 5–6 of one digit,
- *                quad + pair, or triple + pair).
- *   - SILVER   : 2–4 matching digits OR simple repeats (e.g. single pair, triple, double pair).
- *   - FREE     : Random / no meaningful repeating pattern (0 matching repeated digits).
+ * Exact classification priority (evaluated strictly from rarest down to FREE):
+ *   1. DIAMOND_PRO_MAX : Exclusively ten zeros ("0000000000") — PKR 500,000. NEVER classified lower.
+ *   2. SUPER_DIAMOND   : All 10 digits identical ("1111111111".."9999999999") — PKR 150,000.
+ *   3. DIAMOND         : 9-of-a-kind, full 10-digit palindrome, 9-digit consecutive run,
+ *                        full 2-digit alternating (e.g. 1212121212), full mirror half (1234512345),
+ *                        or 8-of-a-kind ultra cluster.
+ *   4. PLATINUM        : Strong multi-group patterns (e.g. 1112223345, 1113333987, 1122334455,
+ *                        dual triples like 1112224567, 7-of-a-kind, or 7+ matched cluster).
+ *   5. GOLD            : 5–6 matching digits or strong repeated combinations (e.g. quad+pair, triple+pair).
+ *   6. SILVER          : 2–4 matching digits or simple repeats (single pair, triple, double pair).
+ *   7. FREE            : Genuinely random / no repeating pattern (0 matched repeated digits) — PKR 0.
  *
- * Backward-compatibility: legacy category names "NORMAL" -> FREE and "DIAMOND" -> GOLDEN.
+ * Backward compatibility:
+ *   - "NORMAL" / "FREE" -> FREE
+ *   - "GOLDEN" / "DIAMOND" -> DIAMOND
+ *   - "SUPER DIAMOND" / "SUPER_DIAMOND" -> SUPER_DIAMOND
+ *   - "DIAMOND PRO MAX" / "DIAMOND_PRO_MAX" -> DIAMOND_PRO_MAX
  */
 enum class TogetherNumberCategory(
     val displayName: String,
     val diffRangeLabel: String,
     val defaultPriceUsd: Double,
+    val defaultPricePkr: Long,
     val badgeColorHex: String,
     val playProductId: String
 ) {
-    FREE("Free", "Standard", 0.00, "#64748B", ""),
-    SILVER("Silver", "2–4 Match", 3.62, "#94A3B8", "together_num_silver"),
-    GOLD("Gold", "5–6 Match", 14.46, "#F59E0B", "together_num_gold"),
-    PLATINUM("Platinum", "7–8 Match / Multi-Group", 54.23, "#38BDF8", "together_num_platinum"),
-    GOLDEN("Golden", "9–10 Match / Full Pattern", 180.77, "#C084FC", "together_num_golden");
+    FREE("Free", "Random", 0.00, 0L, "#64748B", ""),
+    SILVER("Silver", "Simple Repeat (2–4)", 3.62, 1_000L, "#94A3B8", "together_num_silver"),
+    GOLD("Gold", "Strong Repeat (5–6)", 14.46, 4_000L, "#F59E0B", "together_num_gold"),
+    PLATINUM("Platinum", "Multi-Group (7–8)", 54.23, 15_000L, "#38BDF8", "together_num_platinum"),
+    DIAMOND("Diamond", "Full Pattern (9 / Mirror)", 180.77, 50_000L, "#C084FC", "together_num_diamond"),
+    SUPER_DIAMOND("SUPER DIAMOND", "All 10 Same (1–9)", 540.00, 150_000L, "#F472B6", "together_num_super_diamond"),
+    DIAMOND_PRO_MAX("DIAMOND PRO MAX", "0000000000 Exclusive", 1_800.00, 500_000L, "#22D3EE", "together_num_diamond_pro_max");
 
     companion object {
+        val paidTiers: List<TogetherNumberCategory> = entries.filter { it != FREE }
+
         fun fromNameOrNormal(raw: String?): TogetherNumberCategory {
-            val normalized = raw?.trim()?.uppercase().orEmpty()
+            val normalized = raw?.trim()?.uppercase(Locale.US)?.replace('-', '_')?.replace(' ', '_').orEmpty()
             return when (normalized) {
                 "FREE", "NORMAL" -> FREE
                 "SILVER" -> SILVER
                 "GOLD" -> GOLD
                 "PLATINUM" -> PLATINUM
-                "GOLDEN", "DIAMOND" -> GOLDEN
+                "DIAMOND", "GOLDEN" -> DIAMOND
+                "SUPER_DIAMOND", "SUPERDIAMOND" -> SUPER_DIAMOND
+                "DIAMOND_PRO_MAX", "DIAMONDPROMAX" -> DIAMOND_PRO_MAX
                 else -> FREE
             }
         }
@@ -56,7 +71,8 @@ data class NumberClassification(
     val differenceCount: Int,
     val category: TogetherNumberCategory,
     val patternLabel: String,
-    val defaultPriceUsd: Double
+    val defaultPriceUsd: Double,
+    val defaultPricePkr: Long
 )
 
 enum class NumberTierFilter(val label: String) {
@@ -67,10 +83,10 @@ enum class NumberTierFilter(val label: String) {
 
 enum class NumberPriceRange(val label: String, val minUsd: Double, val maxUsd: Double) {
     ANY("Any Price", 0.0, 1_000_000.0),
-    FREE_ONLY("Free ($0)", 0.0, 0.0),
-    UNDER_20("Under $20", 0.01, 19.99),
-    BETWEEN_20_100("$20 – $100", 20.0, 100.0),
-    OVER_100("$100+", 100.01, 1_000_000.0)
+    FREE_ONLY("Free (PKR 0)", 0.0, 0.0),
+    UNDER_20("Under PKR 5,500", 0.01, 19.99),
+    BETWEEN_20_200("PKR 5.5k – 55k", 20.0, 200.0),
+    OVER_200("PKR 55k+", 200.01, 1_000_000.0)
 }
 
 enum class NumberSortOption(val label: String, val dbKey: String) {
@@ -81,13 +97,22 @@ enum class NumberSortOption(val label: String, val dbKey: String) {
 
 object TogetherNumberEngine {
     const val NUMBER_LENGTH = 10
+    const val DIAMOND_PRO_MAX_NUMBER = "0000000000"
+    val SUPER_DIAMOND_NUMBERS: List<String> = (1..9).map { d -> d.toString().repeat(NUMBER_LENGTH) }
+
     private val random = SecureRandom()
 
     fun normalizeDigits(raw: String): String = raw.filter(Char::isDigit)
 
+    /**
+     * Validates a 10-digit Together Number pattern.
+     * Deliberately accepts "0000000000" exclusively for the DIAMOND PRO MAX tier while rejecting
+     * other malformed leading-zero strings.
+     */
     fun isValidTenDigitNumber(raw: String): Boolean {
         val digits = normalizeDigits(raw)
-        return digits.length == NUMBER_LENGTH && digits.first() != '0'
+        if (digits.length != NUMBER_LENGTH) return false
+        return digits == DIAMOND_PRO_MAX_NUMBER || digits.first() != '0'
     }
 
     fun formatDisplay(raw: String): String {
@@ -97,12 +122,14 @@ object TogetherNumberEngine {
         } else raw
     }
 
+    fun formatQualifiedDisplay(countryIso: String, dialCode: String, rawNumber: String, includeFlag: Boolean = false): String {
+        return CountryCodes.formatQualified(countryIso, dialCode, rawNumber, includeFlag)
+    }
+
     /**
      * Classifies any 10-digit Together Number using deterministic pattern scoring.
-     * Priority order: GOLDEN -> PLATINUM -> GOLD -> SILVER -> FREE.
-     *
-     * Note: [forcePremiumTier] is kept for source compatibility with callers; classification is
-     * strictly pattern-based regardless of flag.
+     * Priority order:
+     *   DIAMOND_PRO_MAX -> SUPER_DIAMOND -> DIAMOND -> PLATINUM -> GOLD -> SILVER -> FREE
      */
     fun classify(rawNumber: String, forcePremiumTier: Boolean = false): NumberClassification {
         val digits = normalizeDigits(rawNumber)
@@ -124,42 +151,56 @@ object TogetherNumberEngine {
         val pairGroups = repeatedGroups.count { it == 2 }
         val longestRun = computeLongestConsecutiveRun(digits)
 
-        val isSolid = distinctCount == 1
+        val isAllZeros = digits == DIAMOND_PRO_MAX_NUMBER
+        val isSolidNonZero = distinctCount == 1 && !isAllZeros
         val isNineOfKind = maxFreq >= 9
+        val isEightOfKind = maxFreq == 8
         val isFullPalindrome = digits == digits.reversed()
         val isFullAlternating2 = digits.length == 10 &&
             digits[0] != digits[1] &&
             (0 until 10).all { idx -> digits[idx] == digits[idx % 2] }
         val isFullHalfRepeat = digits.substring(0, 5) == digits.substring(5, 10)
         val isNineDigitRun = longestRun >= 9
+        val hasTripleTripleOrMore = tripleOrMoreGroups >= 2
+        val hasRepeatedPrefixGroup = digits.length == 10 &&
+            digits.substring(0, 3).all { it == digits[0] } &&
+            digits.substring(3, 6).all { it == digits[3] } &&
+            digits[6] == digits[7]
 
-        // Strict priority: GOLDEN -> PLATINUM -> GOLD -> SILVER -> FREE
+        // Strict priority: DIAMOND_PRO_MAX -> SUPER_DIAMOND -> DIAMOND -> PLATINUM -> GOLD -> SILVER -> FREE
         val (tier, patternLabel, rarityRank) = when {
-            // GOLDEN (highest tier: 9–10 matching / full-number patterns)
-            isSolid -> Triple(TogetherNumberCategory.GOLDEN, "Royal Solid (All Same)", 0)
-            isNineOfKind || isNineDigitRun -> Triple(TogetherNumberCategory.GOLDEN, "Golden Ultra (${maxFreq}x digit)", 0)
-            isFullPalindrome -> Triple(TogetherNumberCategory.GOLDEN, "Golden Palindrome (10-digit mirror)", 1)
-            isFullAlternating2 -> Triple(TogetherNumberCategory.GOLDEN, "Golden Alternating (${digits.take(2)}×5)", 1)
-            isFullHalfRepeat -> Triple(TogetherNumberCategory.GOLDEN, "Golden Mirror Half (${digits.take(5)}×2)", 1)
+            // 7. DIAMOND PRO MAX (0000000000 exclusive — PKR 500,000)
+            isAllZeros -> Triple(TogetherNumberCategory.DIAMOND_PRO_MAX, "Diamond Pro Max (Ten Zeros)", 0)
 
-            // PLATINUM (7–8 matching digits or multiple strong groups: 11122233, 111+222, 111+3333, 1122334455)
-            maxFreq >= 7 -> Triple(TogetherNumberCategory.PLATINUM, "Platinum VIP (${maxFreq}x digit)", 2)
-            tripleOrMoreGroups >= 2 -> Triple(TogetherNumberCategory.PLATINUM, "Platinum Multi-Group (${repeatedGroups.joinToString("+")})", 2)
-            pairGroups >= 4 -> Triple(TogetherNumberCategory.PLATINUM, "Platinum Quint/Quad Pairs (${pairGroups} pairs)", 2)
-            matchedCount in 7..10 -> Triple(TogetherNumberCategory.PLATINUM, "Platinum Cluster ($matchedCount matching digits)", 3)
+            // 6. SUPER DIAMOND (1111111111..9999999999 — PKR 150,000)
+            isSolidNonZero -> Triple(TogetherNumberCategory.SUPER_DIAMOND, "Super Diamond (All 10 Identical)", 1)
 
-            // GOLD (5–6 matching digits / strong repeated combinations)
-            maxFreq in 5..6 -> Triple(TogetherNumberCategory.GOLD, "Gold Repeat (${maxFreq}x digit)", 4)
-            matchedCount in 5..6 -> Triple(TogetherNumberCategory.GOLD, "Gold Combo ($matchedCount matching • ${repeatedGroups.joinToString("+")})", 5)
+            // 5. DIAMOND (9-of-a-kind, full palindrome, alternating 2-digit, mirror half, 8-of-a-kind)
+            isNineOfKind || isNineDigitRun -> Triple(TogetherNumberCategory.DIAMOND, "Diamond Ultra (${maxFreq}x digit)", 2)
+            isFullPalindrome -> Triple(TogetherNumberCategory.DIAMOND, "Diamond Palindrome (10-digit mirror)", 2)
+            isFullAlternating2 -> Triple(TogetherNumberCategory.DIAMOND, "Diamond Alternating (${digits.take(2)}×5)", 2)
+            isFullHalfRepeat -> Triple(TogetherNumberCategory.DIAMOND, "Diamond Mirror Half (${digits.take(5)}×2)", 3)
+            isEightOfKind -> Triple(TogetherNumberCategory.DIAMOND, "Diamond Elite (8x digit)", 3)
 
-            // SILVER (2–4 matching digits / simple repeats)
-            maxFreq == 4 -> Triple(TogetherNumberCategory.SILVER, "Silver Quad (4x digit)", 6)
-            maxFreq == 3 -> Triple(TogetherNumberCategory.SILVER, "Silver Triple (3x digit)", 7)
-            matchedCount in 2..4 -> Triple(TogetherNumberCategory.SILVER, "Silver Repeat ($matchedCount matching digits)", 8)
-            forcePremiumTier -> Triple(TogetherNumberCategory.SILVER, "Silver Standard", 8)
+            // 4. PLATINUM (multi-group / strong patterns e.g. 1112223345, 1113333987, 1122334455)
+            maxFreq >= 7 -> Triple(TogetherNumberCategory.PLATINUM, "Platinum VIP (${maxFreq}x digit)", 4)
+            hasRepeatedPrefixGroup -> Triple(TogetherNumberCategory.PLATINUM, "Platinum Triple-Triple-Pair (${digits.take(8)})", 4)
+            hasTripleTripleOrMore -> Triple(TogetherNumberCategory.PLATINUM, "Platinum Multi-Group (${repeatedGroups.joinToString("+")})", 4)
+            pairGroups >= 4 -> Triple(TogetherNumberCategory.PLATINUM, "Platinum Multi-Pairs (${pairGroups} pairs)", 5)
+            matchedCount in 7..10 -> Triple(TogetherNumberCategory.PLATINUM, "Platinum Cluster ($matchedCount matching digits)", 5)
 
-            // FREE (random / no meaningful repeated pattern)
-            else -> Triple(TogetherNumberCategory.FREE, "Free Standard (Random)", 9)
+            // 3. GOLD (5–6 matching digits / strong repeated combinations)
+            maxFreq in 5..6 -> Triple(TogetherNumberCategory.GOLD, "Gold Repeat (${maxFreq}x digit)", 6)
+            matchedCount in 5..6 -> Triple(TogetherNumberCategory.GOLD, "Gold Combo ($matchedCount matching • ${repeatedGroups.joinToString("+")})", 7)
+
+            // 2. SILVER (2–4 matching digits / simple repeats)
+            maxFreq == 4 -> Triple(TogetherNumberCategory.SILVER, "Silver Quad (4x digit)", 8)
+            maxFreq == 3 -> Triple(TogetherNumberCategory.SILVER, "Silver Triple (3x digit)", 9)
+            matchedCount in 2..4 -> Triple(TogetherNumberCategory.SILVER, "Silver Repeat ($matchedCount matching digits)", 10)
+            forcePremiumTier -> Triple(TogetherNumberCategory.SILVER, "Silver Standard", 10)
+
+            // 1. FREE (genuinely random / no meaningful repeated pattern)
+            else -> Triple(TogetherNumberCategory.FREE, "Free Standard (Random)", 11)
         }
 
         return NumberClassification(
@@ -169,7 +210,8 @@ object TogetherNumberEngine {
             differenceCount = rarityRank,
             category = tier,
             patternLabel = patternLabel,
-            defaultPriceUsd = tier.defaultPriceUsd
+            defaultPriceUsd = tier.defaultPriceUsd,
+            defaultPricePkr = tier.defaultPricePkr
         )
     }
 
@@ -189,7 +231,7 @@ object TogetherNumberEngine {
     }
 
     /**
-     * Lower rank = rarer/stronger pattern (0 = GOLDEN, 9 = FREE) for consistent SQL sorting.
+     * Lower rank = rarer/stronger pattern (0 = DIAMOND_PRO_MAX, 11 = FREE) for SQL sorting.
      */
     fun computeDifferenceCount(rawNumber: String): Int {
         val digits = normalizeDigits(rawNumber)
@@ -217,9 +259,7 @@ object TogetherNumberEngine {
         }
         repeat(80) {
             val pool = (0..9).toMutableList()
-            val firstIdx = pool.indexOfFirst { it != 0 }
-            val firstCandidates = (1..9).shuffled(random)
-            val first = firstCandidates.first()
+            val first = (1..9).shuffled(random).first()
             pool.remove(first)
             pool.shuffle(random)
             val candidate = "$first${pool.joinToString("")}"
@@ -229,7 +269,7 @@ object TogetherNumberEngine {
     }
 
     /**
-     * Generates curated Free 10-digit Together Numbers (all distinct random digits -> FREE tier).
+     * Curated genuinely random FREE 10-digit Together Numbers (all 10 digits distinct).
      */
     fun generateSeedNormalCatalog(): List<NumberClassification> {
         val candidates = listOf(
@@ -273,44 +313,66 @@ object TogetherNumberEngine {
     }
 
     /**
-     * Generates curated premium candidate numbers across SILVER, GOLD, PLATINUM, and GOLDEN tiers.
+     * Curated premium candidate numbers across ALL paid tiers:
+     *   SILVER, GOLD, PLATINUM, DIAMOND, SUPER_DIAMOND (1111111111..9999999999),
+     *   and DIAMOND_PRO_MAX (0000000000).
      */
     fun generateSeedMarketplaceCatalog(): List<NumberClassification> {
-        val candidates = listOf(
-            // GOLDEN (9–10 matching / full-number patterns)
-            "9999999999",
-            "7777777778",
-            "8888888808",
-            "1212121212",
-            "1234554321",
-            "5555555550",
-            // PLATINUM (7–8 matching / multiple strong groups)
-            "1112223345",
-            "1113333987",
-            "1122334455",
-            "1111111123",
-            "5555555567",
-            "4444202644",
-            "5555555123",
-            "1112224567",
-            // GOLD (5–6 matching digits / strong repeated combinations)
-            "9999991234",
-            "7777772026",
-            "2222221984",
-            "3333336789",
-            "8888812345",
-            "6666901236",
-            "9999123450",
-            // SILVER (2–4 matching digits / simple repeats)
-            "1123456789",
-            "9000123456",
-            "3141592653",
-            "8080765432",
-            "5000246813",
-            "2220193847",
-            "7070135791",
-            "6661239874"
-        )
+        val candidates = buildList {
+            // DIAMOND PRO MAX (PKR 500,000)
+            add(DIAMOND_PRO_MAX_NUMBER)
+            // SUPER DIAMOND (PKR 150,000)
+            addAll(SUPER_DIAMOND_NUMBERS)
+            // DIAMOND (PKR 50,000)
+            addAll(
+                listOf(
+                    "7777777778",
+                    "8888888808",
+                    "1212121212",
+                    "1234554321",
+                    "5555555550",
+                    "1111111123",
+                    "5555555567"
+                )
+            )
+            // PLATINUM (PKR 15,000)
+            addAll(
+                listOf(
+                    "1112223345",
+                    "1112223333",
+                    "1113333987",
+                    "1122334455",
+                    "4444202644",
+                    "5555555123",
+                    "1112224567"
+                )
+            )
+            // GOLD (PKR 4,000)
+            addAll(
+                listOf(
+                    "9999991234",
+                    "7777772026",
+                    "2222221984",
+                    "3333336789",
+                    "8888812345",
+                    "6666901236",
+                    "9999123450"
+                )
+            )
+            // SILVER (PKR 1,000)
+            addAll(
+                listOf(
+                    "1123456789",
+                    "9000123456",
+                    "3141592653",
+                    "8080765432",
+                    "5000246813",
+                    "2220193847",
+                    "7070135791",
+                    "6661239874"
+                )
+            )
+        }
         return candidates
             .map { classify(it, forcePremiumTier = false) }
             .filter { it.category != TogetherNumberCategory.FREE }
@@ -318,17 +380,26 @@ object TogetherNumberEngine {
     }
 
     /**
-     * Complete catalog (Free + Paid Premium) for database seeding.
+     * Complete catalog (Free + all Paid Premium tiers) for database seeding.
      */
     fun generateAllSeedCatalog(): List<NumberClassification> =
         (generateSeedNormalCatalog() + generateSeedMarketplaceCatalog()).distinctBy { it.number }
 
     fun formatUsd(amount: Double): String {
         val rounded = (amount * 100.0).roundToLong() / 100.0
-        return String.format(java.util.Locale.US, "$%.2f", rounded)
+        return String.format(Locale.US, "$%.2f", rounded)
+    }
+
+    fun formatPkr(amountPkr: Long): String {
+        val nf = NumberFormat.getIntegerInstance(Locale.US)
+        return "PKR ${nf.format(amountPkr)}"
     }
 
     fun formatUsdOrFree(amount: Double, category: TogetherNumberCategory): String =
         if (category == TogetherNumberCategory.FREE || amount <= 0.0) "FREE"
         else formatUsd(amount)
+
+    fun formatPkrOrFree(amountPkr: Long, category: TogetherNumberCategory): String =
+        if (category == TogetherNumberCategory.FREE || amountPkr <= 0L) "FREE"
+        else formatPkr(amountPkr)
 }

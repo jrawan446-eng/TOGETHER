@@ -106,6 +106,7 @@ import com.example.ui.theme.AmberGold
 import com.example.ui.theme.AquaTeal
 import com.example.ui.theme.CoralRose
 import com.example.ui.theme.ElectricIndigo
+import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.ObsidianDeep
 import kotlinx.coroutines.delay
 import org.webrtc.EglBase
@@ -212,9 +213,15 @@ fun ActiveCallScreen(
             onEnsureMedia(hasAudioPerm, cameraOn && hasCameraPerm)
         }
         hardwareManager.setAudioRoute(AudioRoute.SPEAKER, micMuted)
-        while (true) {
-            delay(1000L)
-            elapsedSeconds += 1L
+    }
+
+    // Only advance active call talk timer once the WebRTC peer connection is genuinely CONNECTED.
+    LaunchedEffect(call.id, webRtcState.connectionState) {
+        if (webRtcState.connectionState == "CONNECTED") {
+            while (true) {
+                delay(1000L)
+                elapsedSeconds += 1L
+            }
         }
     }
 
@@ -284,17 +291,41 @@ fun ActiveCallScreen(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val mins = elapsedSeconds / 60
                     val secs = elapsedSeconds % 60
+                    val (statusLabel, statusColor) = when {
+                        webRtcState.connectionState == "CONNECTED" ->
+                            "%02d:%02d • Connected".format(mins, secs) to EmeraldLive
+                        webRtcState.connectionState == "DISCONNECTED" ->
+                            "Reconnecting..." to AmberGold
+                        webRtcState.connectionState == "FAILED" ->
+                            "Failed — Check Network / TURN" to CoralRose
+                        call.status == "RINGING" ->
+                            "Ringing..." to AmberGold
+                        else ->
+                            "Connecting..." to AquaTeal
+                    }
+                    Surface(shape = RoundedCornerShape(8.dp), color = statusColor.copy(alpha = 0.18f)) {
+                        Text(
+                            text = statusLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = statusColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .testTag("call_connection_status_badge")
+                        )
+                    }
                     Text(
-                        text = "%02d:%02d • ${webRtcState.connectionState} • ${webRtcState.transportMode}".format(mins, secs),
+                        text = webRtcState.transportMode,
                         style = MaterialTheme.typography.labelSmall,
-                        color = AquaTeal,
+                        color = Color.White.copy(alpha = 0.72f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     if (networkQuality != NetworkQuality.HD_OPTIMAL) {
                         Surface(shape = RoundedCornerShape(8.dp), color = AmberGold.copy(alpha = 0.2f)) {
                             Text(
-                                text = if (networkQuality == NetworkQuality.RECONNECTING) "Reconnecting" else "Low Bandwidth",
+                                text = if (networkQuality == NetworkQuality.RECONNECTING) "No Network" else "Low Bandwidth",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = AmberGold,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -720,9 +751,10 @@ fun ActiveCallScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = {
+                val hasBt = hardwareManager.hasBluetoothDeviceAvailable()
                 val next = when (audioRoute) {
                     AudioRoute.SPEAKER -> AudioRoute.EARPIECE
-                    AudioRoute.EARPIECE -> AudioRoute.BLUETOOTH
+                    AudioRoute.EARPIECE -> if (hasBt) AudioRoute.BLUETOOTH else AudioRoute.SPEAKER
                     AudioRoute.BLUETOOTH -> AudioRoute.SPEAKER
                 }
                 if (next == AudioRoute.BLUETOOTH && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&

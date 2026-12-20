@@ -85,6 +85,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.core.CountryCodes
 import com.example.core.CryptoManager
 import com.example.core.NumberPriceRange
 import com.example.core.NumberSortOption
@@ -106,6 +107,7 @@ import com.example.data.local.NumberMarketplaceEntity
 import com.example.data.local.PricingConfigEntity
 import com.example.data.normalizeEmailInput
 import com.example.data.normalizeUsernameInput
+import com.example.ui.components.CountrySelectorField
 import com.example.ui.components.GlassCard
 import com.example.ui.components.LiveAvailabilityBanner
 import com.example.ui.components.TogetherNumberFilterControls
@@ -157,9 +159,11 @@ fun AuthScreen(
     var premiumPriceRange by remember { mutableStateOf(NumberPriceRange.ANY) }
     var premiumSortOption by remember { mutableStateOf(NumberSortOption.PRICE_ASC) }
     var premiumCheckResult by remember { mutableStateOf<NumberAvailabilityResult?>(null) }
+    var regSelectedCountry by remember { mutableStateOf(CountryCodes.defaultCountry) }
     var regSelectedNumber by remember { mutableStateOf("") }
     var regSelectedCategory by remember { mutableStateOf(TogetherNumberCategory.FREE) }
     var regSelectedPriceUsd by remember { mutableStateOf(0.0) }
+    var regSelectedPricePkr by remember { mutableLongStateOf(0L) }
     var regDisplayName by remember { mutableStateOf("") }
     var regUsername by remember { mutableStateOf("") }
     var regBio by remember { mutableStateOf("Experiencing Together") }
@@ -173,27 +177,28 @@ fun AuthScreen(
     var nowTickMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var showGoogleRecoverDialog by remember { mutableStateOf(false) }
 
-    val takenNumbers = remember(savedAccounts) {
-        savedAccounts.map { it.togetherNumber }.filter { it.isNotBlank() }.toSet()
+    val takenQualifiedIds = remember(savedAccounts) {
+        savedAccounts.map { it.togetherQualifiedNumber }.filter { it.isNotBlank() }.toSet()
     }
     val pricingMap = remember(pricingConfigs) { pricingConfigs.associateBy { it.category } }
     val resolvedPriceMap = remember(pricingMap) {
         buildMap<String, Double> {
-            TogetherNumberCategory.entries.filter { it != TogetherNumberCategory.FREE }.forEach { cat ->
+            TogetherNumberCategory.paidTiers.forEach { cat ->
                 put(cat.name, pricingMap[cat.name]?.priceUsd ?: cat.defaultPriceUsd)
             }
         }
     }
-    val availableNormalListings = remember(marketplaceListings, takenNumbers, freeSearchQuery, freeSortOption, pricingMap) {
+    val availableNormalListings = remember(marketplaceListings, takenQualifiedIds, regSelectedCountry.iso, freeSearchQuery, freeSortOption) {
         val cleanQ = TogetherNumberEngine.normalizeDigits(freeSearchQuery).take(10)
         marketplaceListings
             .filter { item ->
-                TogetherNumberCategory.fromNameOrNormal(item.category) == TogetherNumberCategory.FREE &&
+                CountryCodes.normalizeIso(item.countryIso) == regSelectedCountry.iso &&
+                    TogetherNumberCategory.fromNameOrNormal(item.category) == TogetherNumberCategory.FREE &&
                     item.status == "AVAILABLE" &&
-                    item.number !in takenNumbers &&
+                    item.qualifiedId !in takenQualifiedIds &&
                     (cleanQ.isEmpty() || item.number.contains(cleanQ))
             }
-            .map { it.copy(category = TogetherNumberCategory.FREE.name, priceUsd = 0.0) }
+            .map { it.copy(category = TogetherNumberCategory.FREE.name, priceUsd = 0.0, pricePkr = 0L) }
             .let { list ->
                 when (freeSortOption) {
                     NumberSortOption.PATTERN -> list.sortedWith(compareBy<NumberMarketplaceEntity> { it.differenceCount }.thenBy { it.number })
@@ -204,7 +209,8 @@ fun AuthScreen(
     }
     val filteredPremiumListings = remember(
         marketplaceListings,
-        takenNumbers,
+        takenQualifiedIds,
+        regSelectedCountry.iso,
         premiumSearchQuery,
         premiumCategoryFilter,
         premiumPriceRange,
@@ -213,12 +219,16 @@ fun AuthScreen(
     ) {
         val cleanQ = TogetherNumberEngine.normalizeDigits(premiumSearchQuery).take(10)
         marketplaceListings
-            .filter { TogetherNumberCategory.fromNameOrNormal(it.category) != TogetherNumberCategory.FREE }
+            .filter {
+                CountryCodes.normalizeIso(it.countryIso) == regSelectedCountry.iso &&
+                    TogetherNumberCategory.fromNameOrNormal(it.category) != TogetherNumberCategory.FREE
+            }
             .map { item ->
                 val cat = TogetherNumberCategory.fromNameOrNormal(item.category)
                 val resolvedPrice = pricingMap[cat.name]?.priceUsd ?: item.priceUsd
-                val effectiveStatus = if (item.number in takenNumbers && item.status == "AVAILABLE") "SOLD" else item.status
-                item.copy(category = cat.name, priceUsd = resolvedPrice, status = effectiveStatus)
+                val resolvedPkr = pricingMap[cat.name]?.pricePkr?.takeIf { it > 0L } ?: cat.defaultPricePkr
+                val effectiveStatus = if (item.qualifiedId in takenQualifiedIds && item.status == "AVAILABLE") "SOLD" else item.status
+                item.copy(category = cat.name, priceUsd = resolvedPrice, pricePkr = resolvedPkr, status = effectiveStatus)
             }
             .filter { item ->
                 val matchesCat = premiumCategoryFilter == "ALL" || item.category.equals(premiumCategoryFilter, ignoreCase = true)
@@ -228,16 +238,16 @@ fun AuthScreen(
             }
             .let { list ->
                 when (premiumSortOption) {
-                    NumberSortOption.PRICE_ASC -> list.sortedWith(compareBy<NumberMarketplaceEntity> { it.priceUsd }.thenBy { it.number })
-                    NumberSortOption.PRICE_DESC -> list.sortedWith(compareByDescending<NumberMarketplaceEntity> { it.priceUsd }.thenBy { it.number })
+                    NumberSortOption.PRICE_ASC -> list.sortedWith(compareBy<NumberMarketplaceEntity> { it.pricePkr }.thenBy { it.priceUsd }.thenBy { it.number })
+                    NumberSortOption.PRICE_DESC -> list.sortedWith(compareByDescending<NumberMarketplaceEntity> { it.pricePkr }.thenByDescending { it.priceUsd }.thenBy { it.number })
                     NumberSortOption.PATTERN -> list.sortedWith(compareBy<NumberMarketplaceEntity> { it.differenceCount }.thenBy { it.number })
                 }
             }
     }
 
-    LaunchedEffect(regStep) {
+    LaunchedEffect(regStep, regSelectedCountry.iso) {
         if (regStep == 2) {
-            authRepository.refreshNumberCatalog()
+            authRepository.refreshNumberCatalog(regSelectedCountry.iso)
         }
     }
 
@@ -858,9 +868,21 @@ fun AuthScreen(
                             Text("Step 2: Select Mandatory Together Number", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Your unique 10-digit Together Number is your public identity for chats, calls, contacts, and QR discovery.",
+                                text = "Select your country and unique 10-digit Together Number (e.g. PK +92 | 1112223333 or UK +44 | 1112223333).",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            CountrySelectorField(
+                                selectedCountry = regSelectedCountry,
+                                onCountrySelected = { c ->
+                                    regSelectedCountry = c
+                                    regSelectedNumber = ""
+                                    freeCheckResult = null
+                                    premiumCheckResult = null
+                                },
+                                label = "Country Prefix",
+                                testTagPrefix = "reg_country"
                             )
                             Spacer(modifier = Modifier.height(10.dp))
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -880,7 +902,7 @@ fun AuthScreen(
 
                             if (regNumberTier == "FREE") {
                                 Text(
-                                    text = "Search Available Free Normal Numbers",
+                                    text = "Search Available Free Numbers (${regSelectedCountry.displayCode} ${regSelectedCountry.dialCode})",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = AquaTeal
                                 )
@@ -897,7 +919,7 @@ fun AuthScreen(
                                     checkButtonTag = "reg_free_check_button",
                                     onCheckExact = {
                                         scope.launch {
-                                            freeCheckResult = authRepository.checkNumberAvailability(freeSearchQuery)
+                                            freeCheckResult = authRepository.checkNumberAvailability(freeSearchQuery, regSelectedCountry.iso)
                                         }
                                     }
                                 )
@@ -933,6 +955,7 @@ fun AuthScreen(
                                                 regSelectedNumber = result.number
                                                 regSelectedCategory = TogetherNumberCategory.FREE
                                                 regSelectedPriceUsd = 0.0
+                                                regSelectedPricePkr = 0L
                                             }
                                         } else null
                                     )
@@ -941,7 +964,7 @@ fun AuthScreen(
                                 if (availableNormalListings.isEmpty()) {
                                     Text(
                                         text = if (freeSearchQuery.isBlank()) {
-                                            "No free numbers are currently available in the catalog."
+                                            "No free numbers are currently available for ${regSelectedCountry.name}."
                                         } else {
                                             "No available Free numbers match \"$freeSearchQuery\"."
                                         },
@@ -954,14 +977,16 @@ fun AuthScreen(
                                         TogetherNumberResultCard(
                                             item = listing,
                                             displayPriceUsd = 0.0,
+                                            displayPricePkr = 0L,
                                             selected = isSelected,
-                                            actionLabel = "Select & Claim Free",
+                                            actionLabel = "SELECT • Claim Free",
                                             onActionClick = {
                                                 regSelectedNumber = listing.number
                                                 regSelectedCategory = TogetherNumberCategory.FREE
                                                 regSelectedPriceUsd = 0.0
+                                                regSelectedPricePkr = 0L
                                             },
-                                            testTag = "reg_free_pick_${listing.number}"
+                                            testTag = "reg_free_pick_${listing.qualifiedId}"
                                         )
                                         Spacer(modifier = Modifier.height(8.dp))
                                     }
@@ -991,13 +1016,13 @@ fun AuthScreen(
                                         premiumSearchQuery = it
                                         premiumCheckResult = null
                                     },
-                                    placeholder = "Search Silver, Gold, Platinum, Golden",
+                                    placeholder = "Search Silver, Gold, Platinum, Diamond, 0000000000",
                                     searchFieldTag = "reg_premium_search_input",
                                     clearButtonTag = "reg_premium_search_clear",
                                     checkButtonTag = "reg_premium_check_button",
                                     onCheckExact = {
                                         scope.launch {
-                                            premiumCheckResult = authRepository.checkNumberAvailability(premiumSearchQuery)
+                                            premiumCheckResult = authRepository.checkNumberAvailability(premiumSearchQuery, regSelectedCountry.iso)
                                         }
                                     }
                                 )
@@ -1006,7 +1031,7 @@ fun AuthScreen(
                                     showTierFilter = false,
                                     selectedTier = NumberTierFilter.PAID,
                                     onTierSelected = {},
-                                    categoryOptions = listOf("ALL", "SILVER", "GOLD", "PLATINUM", "GOLDEN"),
+                                    categoryOptions = listOf("ALL", "SILVER", "GOLD", "PLATINUM", "DIAMOND", "SUPER_DIAMOND", "DIAMOND_PRO_MAX"),
                                     selectedCategory = premiumCategoryFilter,
                                     onCategorySelected = { premiumCategoryFilter = it },
                                     priceMap = resolvedPriceMap,
@@ -1032,12 +1057,13 @@ fun AuthScreen(
                                     Spacer(modifier = Modifier.height(8.dp))
                                     LiveAvailabilityBanner(
                                         result = result,
-                                        actionLabel = if (result.available && !result.isFree) "Select (${TogetherNumberEngine.formatUsd(result.priceUsd)})" else null,
+                                        actionLabel = if (result.available && !result.isFree) "Select (${TogetherNumberEngine.formatPkr(result.pricePkr)})" else null,
                                         onAction = if (result.available && !result.isFree) {
                                             {
                                                 regSelectedNumber = result.number
                                                 regSelectedCategory = result.category
                                                 regSelectedPriceUsd = result.priceUsd
+                                                regSelectedPricePkr = result.pricePkr
                                             }
                                         } else null
                                     )
@@ -1053,17 +1079,20 @@ fun AuthScreen(
                                     filteredPremiumListings.take(12).forEach { listing ->
                                         val cat = TogetherNumberCategory.fromNameOrNormal(listing.category)
                                         val price = resolvedPriceMap[listing.category] ?: listing.priceUsd
+                                        val pricePkr = pricingMap[listing.category]?.pricePkr?.takeIf { it > 0L } ?: cat.defaultPricePkr
                                         TogetherNumberResultCard(
                                             item = listing,
                                             displayPriceUsd = price,
+                                            displayPricePkr = pricePkr,
                                             selected = regSelectedNumber == listing.number,
-                                            actionLabel = "Select (${TogetherNumberEngine.formatUsd(price)})",
+                                            actionLabel = "SELECT • ${TogetherNumberEngine.formatPkr(pricePkr)}",
                                             onActionClick = {
                                                 regSelectedNumber = listing.number
                                                 regSelectedCategory = cat
                                                 regSelectedPriceUsd = price
+                                                regSelectedPricePkr = pricePkr
                                             },
-                                            testTag = "reg_premium_pick_${listing.number}"
+                                            testTag = "reg_premium_pick_${listing.qualifiedId}"
                                         )
                                         Spacer(modifier = Modifier.height(8.dp))
                                     }
@@ -1080,7 +1109,7 @@ fun AuthScreen(
                             Spacer(modifier = Modifier.height(10.dp))
                             if (regSelectedNumber.length == 10) {
                                 Text(
-                                    text = "Selected: ${TogetherNumberEngine.formatDisplay(regSelectedNumber)} • ${regSelectedCategory.displayName} • ${TogetherNumberEngine.formatUsdOrFree(regSelectedPriceUsd, regSelectedCategory)}",
+                                    text = "Selected: ${CountryCodes.formatQualified(regSelectedCountry.iso, regSelectedCountry.dialCode, regSelectedNumber)} • ${regSelectedCategory.displayName} • ${TogetherNumberEngine.formatPkrOrFree(regSelectedPricePkr, regSelectedCategory)}",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = EmeraldLive
                                 )
@@ -1176,7 +1205,8 @@ fun AuthScreen(
                                                 selectedTogetherNumber = regSelectedNumber,
                                                 selectedCategory = regSelectedCategory,
                                                 premiumPriceUsd = regSelectedPriceUsd,
-                                                bio = regBio
+                                                bio = regBio,
+                                                selectedCountryIso = regSelectedCountry.iso
                                             )
                                             isLoading = false
                                             res.fold(

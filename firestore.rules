@@ -43,12 +43,21 @@ service cloud.firestore {
              (!('e164Phone' in data) || (data.e164Phone is string && data.e164Phone.size() <= 24)) &&
              (!('phoneVerified' in data) || data.phoneVerified is bool) &&
              (!('discoverableByPhone' in data) || data.discoverableByPhone is bool) &&
-             (!('togetherNumber' in data) || (data.togetherNumber is string && data.togetherNumber.matches('^[1-9][0-9]{9}$'))) &&
-             (!('togetherNumberCategory' in data) || data.togetherNumberCategory in ['FREE', 'NORMAL', 'SILVER', 'GOLD', 'PLATINUM', 'GOLDEN', 'DIAMOND']) &&
+             (!('togetherNumber' in data) || (data.togetherNumber is string && data.togetherNumber.matches('^(0000000000|[1-9][0-9]{9})$'))) &&
+             (!('togetherCountryIso' in data) || (data.togetherCountryIso is string && data.togetherCountryIso.size() == 2)) &&
+             (!('togetherCountryDialCode' in data) || (data.togetherCountryDialCode is string && data.togetherCountryDialCode.size() <= 8)) &&
+             (!('togetherQualifiedNumber' in data) || (data.togetherQualifiedNumber is string && data.togetherQualifiedNumber.matches('^[A-Z]{2}_(0000000000|[1-9][0-9]{9})$'))) &&
+             (!('togetherNumberCategory' in data) || data.togetherNumberCategory in ['FREE', 'NORMAL', 'SILVER', 'GOLD', 'PLATINUM', 'GOLDEN', 'DIAMOND', 'SUPER_DIAMOND', 'DIAMOND_PRO_MAX']) &&
              (!('twoFactorEnabled' in data) || data.twoFactorEnabled is bool) &&
              data.statusText is string && data.statusText.size() <= 140 &&
              data.lastSeenVisibility in ['EVERYONE', 'CONTACTS', 'NOBODY'] &&
-             data.whoCanMessage in ['EVERYONE', 'CONTACTS'] &&
+             data.whoCanMessage in ['EVERYONE', 'CONTACTS', 'NOBODY'] &&
+             (!('whoCanFriendRequest' in data) || data.whoCanFriendRequest in ['EVERYONE', 'FRIENDS_ONLY', 'NOBODY']) &&
+             (!('whoCanViewProfile' in data) || data.whoCanViewProfile in ['EVERYONE', 'FRIENDS_ONLY', 'NOBODY']) &&
+             (!('onlineStatusVisibility' in data) || data.onlineStatusVisibility in ['EVERYONE', 'FRIENDS_ONLY', 'NOBODY']) &&
+             (!('whoCanCall' in data) || data.whoCanCall in ['EVERYONE', 'FRIENDS_ONLY', 'NOBODY']) &&
+             (!('whoCanViewPosts' in data) || data.whoCanViewPosts in ['EVERYONE', 'FRIENDS_ONLY', 'NOBODY']) &&
+             (!('whoCanDiscoverAccount' in data) || data.whoCanDiscoverAccount in ['EVERYONE', 'FRIENDS_ONLY', 'NOBODY']) &&
              data.readReceiptsEnabled is bool &&
              data.darkThemeEnabled is bool &&
              data.avatarColorHex is string && data.avatarColorHex.size() >= 4 && data.avatarColorHex.size() <= 12 &&
@@ -69,10 +78,23 @@ service cloud.firestore {
              data.statusText is string && data.statusText.size() <= 140 &&
              data.online is bool &&
              data.lastSeenVisibility in ['EVERYONE', 'CONTACTS', 'NOBODY'] &&
+             (!('whoCanMessage' in data) || data.whoCanMessage in ['EVERYONE', 'CONTACTS', 'NOBODY']) &&
+             (!('whoCanFriendRequest' in data) || data.whoCanFriendRequest in ['EVERYONE', 'FRIENDS_ONLY', 'NOBODY']) &&
+             (!('whoCanViewProfile' in data) || data.whoCanViewProfile in ['EVERYONE', 'FRIENDS_ONLY', 'NOBODY']) &&
+             (!('onlineStatusVisibility' in data) || data.onlineStatusVisibility in ['EVERYONE', 'FRIENDS_ONLY', 'NOBODY']) &&
+             (!('whoCanCall' in data) || data.whoCanCall in ['EVERYONE', 'FRIENDS_ONLY', 'NOBODY']) &&
+             (!('whoCanViewPosts' in data) || data.whoCanViewPosts in ['EVERYONE', 'FRIENDS_ONLY', 'NOBODY']) &&
+             (!('whoCanDiscoverAccount' in data) || data.whoCanDiscoverAccount in ['EVERYONE', 'FRIENDS_ONLY', 'NOBODY']) &&
              data.avatarColorHex is string && data.avatarColorHex.size() >= 4 && data.avatarColorHex.size() <= 12 &&
              data.phoneHash is string && data.phoneHash.size() <= 64 &&
-             data.phoneMasked is string && data.phoneMasked.size() <= 24 &&
+             data.phoneMasked is string && data.phoneMasked.size() <= 32 &&
              data.discoverableByPhone is bool &&
+             (!('togetherNumber' in data) || (data.togetherNumber is string && data.togetherNumber.size() <= 10)) &&
+             (!('togetherCountryIso' in data) || (data.togetherCountryIso is string && data.togetherCountryIso.size() <= 4)) &&
+             (!('togetherCountryDialCode' in data) || (data.togetherCountryDialCode is string && data.togetherCountryDialCode.size() <= 8)) &&
+             (!('togetherQualifiedKey' in data) || (data.togetherQualifiedKey is string && data.togetherQualifiedKey.size() <= 20)) &&
+             (!('togetherNumberCategory' in data) || data.togetherNumberCategory in ['FREE', 'NORMAL', 'SILVER', 'GOLD', 'PLATINUM', 'GOLDEN', 'DIAMOND', 'SUPER_DIAMOND', 'DIAMOND_PRO_MAX']) &&
+             (!('ecdhPublicKey' in data) || (data.ecdhPublicKey is string && data.ecdhPublicKey.size() <= 512)) &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
@@ -113,7 +135,7 @@ service cloud.firestore {
              data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
              data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 60 &&
              isBoundedUidList(data.memberUids, 25) && data.memberUids.size() >= 1 &&
-             data.messageType in ['TEXT', 'VOICE', 'IMAGE', 'FILE', 'LOCATION', 'CONTACT', 'AI_SHARED', 'SYSTEM'] &&
+             data.messageType in ['TEXT', 'VOICE', 'IMAGE', 'FILE', 'LOCATION', 'CONTACT', 'PRODUCT', 'AI_SHARED', 'SYSTEM'] &&
              data.body is string && data.body.size() <= 4000 &&
              data.encrypted is bool &&
              data.mediaName is string && data.mediaName.size() <= 200 &&
@@ -179,6 +201,9 @@ service cloud.firestore {
              data.hostLocked is bool &&
              data.inviteCode is string && data.inviteCode.size() >= 4 && data.inviteCode.size() <= 16 &&
              data.latestReaction is string && data.latestReaction.size() <= 32 &&
+             (!('conversationId' in data) || (data.conversationId is string && data.conversationId.size() <= 128)) &&
+             (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 500)) &&
+             (!('sessionActive' in data) || data.sessionActive is bool) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -283,6 +308,8 @@ service cloud.firestore {
                        incoming().keys().hasOnly([
                          'userId', 'email', 'displayName', 'username', 'countryCode', 'phoneNumber',
                          'e164Phone', 'phoneVerified', 'statusText', 'lastSeenVisibility', 'whoCanMessage',
+                         'whoCanFriendRequest', 'whoCanViewProfile', 'onlineStatusVisibility',
+                         'whoCanCall', 'whoCanViewPosts', 'whoCanDiscoverAccount',
                          'readReceiptsEnabled', 'darkThemeEnabled', 'discoverableByPhone', 'avatarColorHex',
                          'photoUri', 'blockedUids', 'statusPrivacyMode', 'statusExcludedUids',
                          'statusAllowedUids', 'createdAt', 'updatedAt'
@@ -295,9 +322,13 @@ service cloud.firestore {
                        incoming().diff(existing()).affectedKeys().hasOnly([
                          'displayName', 'username', 'countryCode', 'phoneNumber', 'e164Phone',
                          'phoneVerified', 'statusText', 'lastSeenVisibility', 'whoCanMessage',
+                         'whoCanFriendRequest', 'whoCanViewProfile', 'onlineStatusVisibility',
+                         'whoCanCall', 'whoCanViewPosts', 'whoCanDiscoverAccount',
                          'readReceiptsEnabled', 'darkThemeEnabled', 'discoverableByPhone',
                          'avatarColorHex', 'photoUri', 'blockedUids', 'statusPrivacyMode',
-                         'statusExcludedUids', 'statusAllowedUids', 'updatedAt'
+                         'statusExcludedUids', 'statusAllowedUids', 'togetherNumber',
+                         'togetherNumberCategory', 'togetherCountryIso', 'togetherCountryDialCode',
+                         'togetherQualifiedNumber', 'updatedAt'
                        ]);
       allow delete: if isOwner(userId);
 
@@ -369,8 +400,12 @@ service cloud.firestore {
                        ]) &&
                        incoming().keys().hasOnly([
                          'userId', 'username', 'usernameLower', 'displayName', 'statusText',
-                         'online', 'lastSeenVisibility', 'avatarColorHex', 'phoneHash',
-                         'phoneMasked', 'discoverableByPhone', 'updatedAt'
+                         'online', 'lastSeenVisibility', 'whoCanMessage', 'whoCanFriendRequest',
+                         'whoCanViewProfile', 'onlineStatusVisibility', 'whoCanCall',
+                         'whoCanViewPosts', 'whoCanDiscoverAccount', 'avatarColorHex', 'phoneHash',
+                         'phoneMasked', 'discoverableByPhone', 'togetherNumber',
+                         'togetherCountryIso', 'togetherCountryDialCode', 'togetherQualifiedKey',
+                         'togetherNumberCategory', 'ecdhPublicKey', 'updatedAt'
                        ]);
       allow update: if isOwner(userId) &&
                        isValidId(userId) &&
@@ -378,8 +413,12 @@ service cloud.firestore {
                        incoming().userId == existing().userId &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
                          'username', 'usernameLower', 'displayName', 'statusText', 'online',
-                         'lastSeenVisibility', 'avatarColorHex', 'phoneHash', 'phoneMasked',
-                         'discoverableByPhone', 'updatedAt'
+                         'lastSeenVisibility', 'whoCanMessage', 'whoCanFriendRequest',
+                         'whoCanViewProfile', 'onlineStatusVisibility', 'whoCanCall',
+                         'whoCanViewPosts', 'whoCanDiscoverAccount', 'avatarColorHex', 'phoneHash', 'phoneMasked',
+                         'discoverableByPhone', 'togetherNumber', 'togetherCountryIso',
+                         'togetherCountryDialCode', 'togetherQualifiedKey', 'togetherNumberCategory',
+                         'ecdhPublicKey', 'updatedAt'
                        ]);
       allow delete: if isOwner(userId) && isValidId(userId);
     }
@@ -531,7 +570,8 @@ service cloud.firestore {
                        incoming().keys().hasOnly([
                          'hostUid', 'memberUids', 'title', 'privacy', 'watchMode', 'videoTitle',
                          'youtubeVideoId', 'playbackState', 'positionMs', 'hostLocked', 'inviteCode',
-                         'latestReaction', 'createdAt', 'updatedAt'
+                         'latestReaction', 'conversationId', 'mediaUrl', 'sessionActive',
+                         'createdAt', 'updatedAt'
                        ]);
       allow update: if isSignedIn() &&
                        isValidId(roomId) &&
@@ -540,9 +580,9 @@ service cloud.firestore {
                        incoming().hostUid == existing().hostUid &&
                        incoming().createdAt == existing().createdAt && (
                          ((!existing().hostLocked || request.auth.uid == existing().hostUid) &&
-                           incoming().diff(existing()).affectedKeys().hasOnly(['playbackState', 'positionMs', 'youtubeVideoId', 'videoTitle', 'watchMode', 'updatedAt'])) ||
+                           incoming().diff(existing()).affectedKeys().hasOnly(['playbackState', 'positionMs', 'youtubeVideoId', 'videoTitle', 'watchMode', 'mediaUrl', 'sessionActive', 'updatedAt'])) ||
                          (request.auth.uid == existing().hostUid &&
-                           incoming().diff(existing()).affectedKeys().hasOnly(['hostLocked', 'privacy', 'title', 'updatedAt'])) ||
+                           incoming().diff(existing()).affectedKeys().hasOnly(['hostLocked', 'privacy', 'title', 'sessionActive', 'updatedAt'])) ||
                          incoming().diff(existing()).affectedKeys().hasOnly(['latestReaction', 'updatedAt']) ||
                          incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
                        );
@@ -730,66 +770,243 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.admin == true;
     }
 
-    // --- 10. Together Numbers Registry (immutable ownership transfers via backend only) ---
-    match /together_numbers/{number} {
-      allow get: if isSignedIn() && number.matches('^[1-9][0-9]{9}$');
+    // --- 10. Together Numbers Registry (country-qualified atomic uniqueness) ---
+    match /together_numbers/{qualifiedId} {
+      allow get: if isSignedIn() && qualifiedId.matches('^[A-Z]{2}_(0000000000|[1-9][0-9]{9})$');
       allow list: if isSignedIn() && request.query.limit <= 30;
-      allow write: if false; // Assigned exclusively via Admin SDK / Cloud Functions transaction
+      allow create: if isSignedIn() &&
+                       qualifiedId.matches('^[A-Z]{2}_(0000000000|[1-9][0-9]{9})$') &&
+                       incoming().ownerUid == request.auth.uid &&
+                       incoming().category == 'FREE' &&
+                       incoming().assignmentType == 'FREE_CLAIM' &&
+                       incoming().status == 'SOLD' &&
+                       incoming().number is string && incoming().number.matches('^[1-9][0-9]{9}$') &&
+                       incoming().countryIso is string && incoming().countryIso.size() == 2;
+      allow update, delete: if isAdmin();
     }
 
     // --- 11. Premium Number Marketplace ---
-    match /number_marketplace/{number} {
-      allow get, list: if isSignedIn() && request.query.limit <= 50;
+    match /number_marketplace/{qualifiedId} {
+      allow get, list: if isSignedIn() && request.query.limit <= 100;
       allow create, update, delete: if isAdmin();
     }
 
     // --- 12. Number Purchase Orders (clients can only submit PENDING_VERIFICATION) ---
     match /number_orders/{orderId} {
       allow get: if isSignedIn() && (existing().buyerUid == request.auth.uid || isAdmin());
-      allow list: if isAdmin() || (isSignedIn() && request.query.limit <= 30);
+      allow list: if isAdmin() || (isSignedIn() && resource.data.buyerUid == request.auth.uid && request.query.limit <= 30);
       allow create: if isSignedIn() &&
                        isValidId(orderId) &&
                        incoming().buyerUid == request.auth.uid &&
                        incoming().status == 'PENDING_VERIFICATION' &&
-                       incoming().number is string && incoming().number.matches('^[1-9][0-9]{9}$') &&
+                       incoming().number is string && incoming().number.matches('^(0000000000|[1-9][0-9]{9})$') &&
                        incoming().priceUsd is number && incoming().priceUsd > 0 &&
                        incoming().keys().hasAll(['number', 'category', 'priceUsd', 'buyerUid', 'status', 'paymentMethod', 'createdAt']);
       allow update, delete: if false; // Payment verification & transfer happen strictly server-side
     }
 
-    // --- 13. Dynamic USD Pricing Config ---
+    // --- 12b. Immutable Number Ownership Audit History ---
+    match /number_ownership_history/{eventId} {
+      allow get: if isSignedIn() && (existing().newOwnerUid == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.newOwnerUid == request.auth.uid && request.query.limit <= 50);
+      allow create: if isSignedIn() &&
+                       isValidId(eventId) &&
+                       incoming().newOwnerUid == request.auth.uid &&
+                       incoming().action in ['CLAIMED_FREE', 'RESERVED'] &&
+                       incoming().number is string && incoming().number.matches('^(0000000000|[1-9][0-9]{9})$');
+      allow update, delete: if false;
+    }
+
+    // --- 13. Dynamic Pricing Config (USD & PKR) ---
     match /pricing_config/{category} {
       allow get, list: if isSignedIn();
       allow write: if isAdmin() &&
-                      category in ['SILVER', 'GOLD', 'PLATINUM', 'GOLDEN', 'DIAMOND'] &&
+                      category in ['SILVER', 'GOLD', 'PLATINUM', 'GOLDEN', 'DIAMOND', 'SUPER_DIAMOND', 'DIAMOND_PRO_MAX'] &&
                       incoming().priceUsd is number && incoming().priceUsd > 0 && incoming().priceUsd <= 100000;
     }
 
-    // --- 14. Business Profiles ---
+    // --- 13a. Together Number Friend Requests (anti-self, privacy & block enforced) ---
+    match /friend_requests/{requestId} {
+      allow get, list: if isSignedIn() && (
+        request.auth.uid == resource.data.senderUid ||
+        request.auth.uid == resource.data.receiverUid ||
+        request.auth.uid in resource.data.participants
+      );
+      allow create: if isSignedIn() &&
+                       isValidId(requestId) &&
+                       incoming().senderUid == request.auth.uid &&
+                       incoming().receiverUid is string &&
+                       incoming().receiverUid != request.auth.uid &&
+                       incoming().status == 'PENDING' &&
+                       isBoundedUidList(incoming().participants, 2) &&
+                       request.auth.uid in incoming().participants &&
+                       incoming().receiverUid in incoming().participants &&
+                       (!exists(/databases/$(database)/documents/public_directory/$(incoming().receiverUid)) ||
+                        !('whoCanFriendRequest' in get(/databases/$(database)/documents/public_directory/$(incoming().receiverUid)).data) ||
+                        get(/databases/$(database)/documents/public_directory/$(incoming().receiverUid)).data.whoCanFriendRequest != 'NOBODY') &&
+                       (!exists(/databases/$(database)/documents/users/$(incoming().receiverUid)) ||
+                        !(request.auth.uid in get(/databases/$(database)/documents/users/$(incoming().receiverUid)).data.blockedUids));
+      allow update: if isSignedIn() &&
+                       isValidId(requestId) &&
+                       (request.auth.uid == existing().senderUid || request.auth.uid == existing().receiverUid) &&
+                       incoming().senderUid == existing().senderUid &&
+                       incoming().receiverUid == existing().receiverUid &&
+                       incoming().status in ['ACCEPTED', 'REJECTED', 'IGNORED', 'BLOCKED', 'CANCELLED', 'PENDING'] &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isSignedIn() &&
+                       isValidId(requestId) &&
+                       (request.auth.uid == existing().senderUid || request.auth.uid == existing().receiverUid);
+    }
+
+    // --- 13b. Global Cloud Signaling Inbox (Internet-first cross-network delivery) ---
+    match /cloud_inbox/{targetUid}/packets/{packetId} {
+      allow get, list, delete: if isOwner(targetUid);
+      allow create: if isSignedIn() &&
+                       isValidId(targetUid) &&
+                       isValidId(packetId) &&
+                       incoming().senderUid == request.auth.uid &&
+                       incoming().targetUid == targetUid &&
+                       incoming().ciphertext is string && incoming().ciphertext.size() >= 1 && incoming().ciphertext.size() <= 32000 &&
+                       incoming().packetType is string && incoming().packetType.size() <= 40 &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       (!exists(/databases/$(database)/documents/users/$(targetUid)) ||
+                        !(request.auth.uid in get(/databases/$(database)/documents/users/$(targetUid)).data.blockedUids)) &&
+                       (incoming().packetType != 'CHAT_MSG' ||
+                        !exists(/databases/$(database)/documents/public_directory/$(targetUid)) ||
+                        !('whoCanMessage' in get(/databases/$(database)/documents/public_directory/$(targetUid)).data) ||
+                        get(/databases/$(database)/documents/public_directory/$(targetUid)).data.whoCanMessage != 'NOBODY') &&
+                       (incoming().packetType != 'CALL_INVITE' ||
+                        !exists(/databases/$(database)/documents/public_directory/$(targetUid)) ||
+                        !('whoCanCall' in get(/databases/$(database)/documents/public_directory/$(targetUid)).data) ||
+                        get(/databases/$(database)/documents/public_directory/$(targetUid)).data.whoCanCall != 'NOBODY');
+      allow update: if false;
+    }
+
+    // --- 14. Business Profiles & Product Catalog (Sections 31-35) ---
     match /business_profiles/{ownerUid} {
-      allow get: if isSignedIn() && isValidId(ownerUid);
-      allow create, update: if isOwner(ownerUid) &&
-                               incoming().companyName is string && incoming().companyName.size() <= 80;
+      allow get: if isSignedIn() && isValidId(ownerUid) &&
+                    (isOwner(ownerUid) ||
+                     !('publicVisible' in existing()) ||
+                     existing().publicVisible == true ||
+                     ('teamMemberUids' in existing() && request.auth.uid in existing().teamMemberUids));
+      allow list: if isSignedIn() && resource.data.publicVisible == true && request.query.limit <= 50;
+      allow create: if isOwner(ownerUid) &&
+                       isValidId(ownerUid) &&
+                       incoming().ownerUid == request.auth.uid &&
+                       incoming().companyName is string && incoming().companyName.size() >= 1 && incoming().companyName.size() <= 80 &&
+                       (!('verifiedBadge' in incoming()) || incoming().verifiedBadge == false);
+      allow update: if isSignedIn() &&
+                       isValidId(ownerUid) &&
+                       (isOwner(ownerUid) || ('teamMemberUids' in existing() && request.auth.uid in existing().teamMemberUids)) &&
+                       incoming().ownerUid == existing().ownerUid &&
+                       incoming().companyName is string && incoming().companyName.size() >= 1 && incoming().companyName.size() <= 80 &&
+                       (!('verifiedBadge' in incoming()) || incoming().verifiedBadge == existing().verifiedBadge);
       allow delete: if isOwner(ownerUid);
     }
 
-    // --- 15. Together Work Documents & Spreadsheets (RBAC collaborators) ---
+    match /business_catalog/{productId} {
+      allow get: if isSignedIn() && isValidId(productId) &&
+                    (existing().published == true || existing().businessOwnerUid == request.auth.uid);
+      allow list: if isSignedIn() &&
+                     (resource.data.published == true || resource.data.businessOwnerUid == request.auth.uid) &&
+                     request.query.limit <= 100;
+      allow create: if isSignedIn() &&
+                       isValidId(productId) &&
+                       incoming().businessOwnerUid == request.auth.uid &&
+                       incoming().name is string && incoming().name.size() >= 1 && incoming().name.size() <= 100 &&
+                       incoming().price is number && incoming().price >= 0;
+      allow update: if isSignedIn() &&
+                       isValidId(productId) && (
+                         (existing().businessOwnerUid == request.auth.uid &&
+                          incoming().businessOwnerUid == existing().businessOwnerUid &&
+                          incoming().price is number && incoming().price >= 0) ||
+                         incoming().diff(existing()).affectedKeys().hasOnly(['inquiryCount', 'viewCount'])
+                       );
+      allow delete: if isSignedIn() && isValidId(productId) && existing().businessOwnerUid == request.auth.uid;
+    }
+
+    // --- 14b. Social Network Posts, Likes & Comments (Sections 27-30) ---
+    match /social_posts/{postId} {
+      allow get: if isSignedIn() && isValidId(postId) &&
+                    (existing().audience != 'PRIVATE' || existing().authorUid == request.auth.uid);
+      allow list: if isSignedIn() && request.query.limit <= 40 &&
+                     (resource.data.audience != 'PRIVATE' || resource.data.authorUid == request.auth.uid);
+      allow create: if isSignedIn() &&
+                       isValidId(postId) &&
+                       incoming().authorUid == request.auth.uid &&
+                       incoming().postType in ['TEXT', 'PHOTO', 'VIDEO', 'SHORT', 'MULTI_IMAGE'] &&
+                       incoming().audience in ['PUBLIC', 'FRIENDS', 'PRIVATE'] &&
+                       incoming().caption is string && incoming().caption.size() <= 1500 &&
+                       incoming().mediaJson is string && incoming().mediaJson.size() <= 185000;
+      allow update: if isSignedIn() &&
+                       isValidId(postId) && (
+                         (existing().authorUid == request.auth.uid &&
+                          incoming().authorUid == existing().authorUid &&
+                          incoming().audience in ['PUBLIC', 'FRIENDS', 'PRIVATE'] &&
+                          incoming().caption is string && incoming().caption.size() <= 1500) ||
+                         incoming().diff(existing()).affectedKeys().hasOnly(['likeCount']) ||
+                         incoming().diff(existing()).affectedKeys().hasOnly(['commentCount']) ||
+                         incoming().diff(existing()).affectedKeys().hasOnly(['shareCount'])
+                       );
+      allow delete: if isSignedIn() && isValidId(postId) && existing().authorUid == request.auth.uid;
+
+      match /likes/{uid} {
+        allow get: if isSignedIn() && isValidId(postId) && isValidId(uid);
+        allow create, delete: if isSignedIn() && isValidId(postId) && request.auth.uid == uid;
+      }
+
+      match /comments/{commentId} {
+        allow get, list: if isSignedIn() && isValidId(postId) && request.query.limit <= 100;
+        allow create: if isSignedIn() &&
+                         isValidId(postId) &&
+                         isValidId(commentId) &&
+                         incoming().authorUid == request.auth.uid &&
+                         incoming().text is string && incoming().text.size() >= 1 && incoming().text.size() <= 600;
+        allow delete: if isSignedIn() && isValidId(postId) && isValidId(commentId) && existing().authorUid == request.auth.uid;
+      }
+    }
+
+    // --- 15. Together Work Documents & Spreadsheets (RBAC collaborators + History) ---
     match /work_documents/{docId} {
-      allow get, list: if isSignedIn() && (request.auth.uid == existing().ownerUid || request.auth.uid in existing().memberUids);
-      allow create: if isSignedIn() && isValidId(docId) && incoming().ownerUid == request.auth.uid;
-      allow update: if isSignedIn() && (request.auth.uid == existing().ownerUid || request.auth.uid in existing().memberUids);
+      allow get, list: if isSignedIn() && (request.auth.uid == resource.data.ownerUid || request.auth.uid in resource.data.memberUids);
+      allow create: if isSignedIn() && isValidId(docId) && incoming().ownerUid == request.auth.uid &&
+                       request.auth.uid in incoming().memberUids;
+      allow update: if isSignedIn() && (request.auth.uid == existing().ownerUid || request.auth.uid in existing().memberUids) &&
+                       incoming().ownerUid == existing().ownerUid;
       allow delete: if isSignedIn() && existing().ownerUid == request.auth.uid;
+
+      match /versions/{versionId} {
+        allow get, list: if isSignedIn() &&
+                            exists(/databases/$(database)/documents/work_documents/$(docId)) &&
+                            request.auth.uid in get(/databases/$(database)/documents/work_documents/$(docId)).data.memberUids;
+        allow create: if isSignedIn() &&
+                         exists(/databases/$(database)/documents/work_documents/$(docId)) &&
+                         request.auth.uid in get(/databases/$(database)/documents/work_documents/$(docId)).data.memberUids &&
+                         incoming().authorUid == request.auth.uid;
+      }
     }
 
     match /work_spreadsheets/{sheetId} {
-      allow get, list: if isSignedIn() && (request.auth.uid == existing().ownerUid || request.auth.uid in existing().memberUids);
-      allow create: if isSignedIn() && isValidId(sheetId) && incoming().ownerUid == request.auth.uid;
-      allow update: if isSignedIn() && (request.auth.uid == existing().ownerUid || request.auth.uid in existing().memberUids);
+      allow get, list: if isSignedIn() && (request.auth.uid == resource.data.ownerUid || request.auth.uid in resource.data.memberUids);
+      allow create: if isSignedIn() && isValidId(sheetId) && incoming().ownerUid == request.auth.uid &&
+                       request.auth.uid in incoming().memberUids;
+      allow update: if isSignedIn() && (request.auth.uid == existing().ownerUid || request.auth.uid in existing().memberUids) &&
+                       incoming().ownerUid == existing().ownerUid;
       allow delete: if isSignedIn() && existing().ownerUid == request.auth.uid;
+
+      match /versions/{versionId} {
+        allow get, list: if isSignedIn() &&
+                            exists(/databases/$(database)/documents/work_spreadsheets/$(sheetId)) &&
+                            request.auth.uid in get(/databases/$(database)/documents/work_spreadsheets/$(sheetId)).data.memberUids;
+        allow create: if isSignedIn() &&
+                         exists(/databases/$(database)/documents/work_spreadsheets/$(sheetId)) &&
+                         request.auth.uid in get(/databases/$(database)/documents/work_spreadsheets/$(sheetId)).data.memberUids &&
+                         incoming().authorUid == request.auth.uid;
+      }
     }
 
     match /workspace_files/{fileId} {
-      allow get, list: if isSignedIn() && (request.auth.uid == existing().ownerUid || request.auth.uid in existing().memberUids);
+      allow get, list: if isSignedIn() && (request.auth.uid == resource.data.ownerUid || request.auth.uid in resource.data.memberUids);
       allow create: if isSignedIn() && isValidId(fileId) && incoming().ownerUid == request.auth.uid;
       allow update, delete: if isSignedIn() && existing().ownerUid == request.auth.uid;
     }

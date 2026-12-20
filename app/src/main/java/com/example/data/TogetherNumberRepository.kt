@@ -2,6 +2,7 @@ package com.example.data
 
 import android.content.Context
 import com.example.R
+import com.example.core.CountryCodes
 import com.example.core.NumberPriceRange
 import com.example.core.NumberSortOption
 import com.example.core.NumberTierFilter
@@ -11,25 +12,34 @@ import com.example.data.local.AccountDao
 import com.example.data.local.NumberMarketplaceDao
 import com.example.data.local.NumberMarketplaceEntity
 import com.example.data.local.NumberOrderEntity
+import com.example.data.local.NumberOwnershipHistoryEntity
 import com.example.data.local.PricingConfigEntity
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
 
 /**
- * Structured live availability result returned when checking an exact 10-digit Together Number.
+ * Structured live availability result returned when checking an exact 10-digit Together Number
+ * under a specific country prefix (e.g. `PK +92 | 1112223333` vs `UK +44 | 1112223333`).
  */
 data class NumberAvailabilityResult(
     val number: String,
+    val countryIso: String = "PK",
+    val countryDialCode: String = "+92",
+    val qualifiedId: String = CountryCodes.buildRegistryKey(countryIso, number),
+    val qualifiedDisplay: String = CountryCodes.formatQualified(countryIso, countryDialCode, number),
     val valid: Boolean,
     val available: Boolean,
     val category: TogetherNumberCategory,
     val differenceCount: Int,
     val patternLabel: String,
     val priceUsd: Double,
+    val pricePkr: Long = category.defaultPricePkr,
     val isFree: Boolean,
     val status: String, // AVAILABLE, RESERVED, SOLD, OWNED, UNLISTED, INVALID
     val message: String,
@@ -37,8 +47,12 @@ data class NumberAvailabilityResult(
 )
 
 /**
- * Unified backend-backed Together Number search, live availability checking, pattern
- * reclassification, and atomic claiming.
+ * Unified backend-backed Together Number registry supporting:
+ *   - International country-qualified identities (`PK_1112223333` vs `GB_1112223333`)
+ *   - Complete 7-tier classification (`FREE`, `SILVER`, `GOLD`, `PLATINUM`, `DIAMOND`,
+ *     `SUPER_DIAMOND` PKR 150,000, `DIAMOND_PRO_MAX` 0000000000 PKR 500,000)
+ *   - Atomic Firestore transactions (`runTransaction`) preventing duplicate claims worldwide
+ *   - Permanent ownership history audit records (`number_ownership_history`)
  *
  * Uses the provisioned named Firestore database (`R.string.firestore_database_id`) whenever
  * Firebase Auth is active — never parameterless `Firebase.firestore`.
@@ -55,100 +69,164 @@ class TogetherNumberRepository(
         return runCatching { FirebaseFirestore.getInstance(dbId) }.getOrNull()
     }
 
+    private fun currentFirebaseUid(): String? = runCatching { Firebase.auth.currentUser?.uid }.getOrNull()
+
     /**
-     * Seeds default pricing config plus the verified Free & Paid Premium catalog rows,
-     * and migrates/reclassifies any existing inventory rows from legacy categories
-     * (`NORMAL`/`DIAMOND` or old frequency-only tiers) into the new deterministic
-     * `GOLDEN -> PLATINUM -> GOLD -> SILVER -> FREE` pattern hierarchy.
+     * Seeds default pricing for all 6 paid tiers plus the Free & Paid catalog for primary
+     * international markets (PK, GB, US, SA), and migrates/reclassifies legacy rows in place
+     * without losing ownership status or ownerUid.
      */
-    suspend fun ensureSeededCatalog() {
-        // Migrate legacy DIAMOND pricing config into GOLDEN pricing config
-        val legacyDiamondPrice = marketplaceDao.getPricing("DIAMOND")
-        if (legacyDiamondPrice != null && marketplaceDao.getPricing(TogetherNumberCategory.GOLDEN.name) == null) {
+    suspend fun ensureSeededCatalog(primaryCountryIso: String = "PK") {
+        // Migrate legacy GOLDEN pricing into DIAMOND pricing if present
+        val legacyGolden = marketplaceDao.getPricing("GOLDEN")
+        if (legacyGolden != null && marketplaceDao.getPricing(TogetherNumberCategory.DIAMOND.name) == null) {
             marketplaceDao.upsertPricing(
                 PricingConfigEntity(
-                    category = TogetherNumberCategory.GOLDEN.name,
-                    priceUsd = legacyDiamondPrice.priceUsd,
-                    updatedBy = legacyDiamondPrice.updatedBy
+                    category = TogetherNumberCategory.DIAMOND.name,
+                    priceUsd = legacyGolden.priceUsd,
+                    pricePkr = TogetherNumberCategory.DIAMOND.defaultPricePkr,
+                    updatedBy = legacyGolden.updatedBy
                 )
             )
         }
 
-        TogetherNumberCategory.entries
-            .filter { it != TogetherNumberCategory.FREE }
-            .forEach { cat ->
-                if (marketplaceDao.getPricing(cat.name) == null) {
-                    marketplaceDao.upsertPricing(
-                        PricingConfigEntity(
-                            category = cat.name,
-                            priceUsd = cat.defaultPriceUsd,
-                            updatedBy = "system"
-                        )
+        TogetherNumberCategory.paidTiers.forEach { cat ->
+            val existing = marketplaceDao.getPricing(cat.name)
+            if (existing == null || existing.pricePkr <= 0L) {
+                marketplaceDao.upsertPricing(
+                    PricingConfigEntity(
+                        category = cat.name,
+                        priceUsd = existing?.priceUsd ?: cat.defaultPriceUsd,
+                        pricePkr = cat.defaultPricePkr,
+                        updatedBy = existing?.updatedBy ?: "system"
                     )
-                }
-            }
-
-        val priceCache = mutableMapOf<String, Double>()
-        TogetherNumberCategory.entries.forEach { cat ->
-            priceCache[cat.name] = if (cat == TogetherNumberCategory.FREE) {
-                0.0
-            } else {
-                marketplaceDao.getPricing(cat.name)?.priceUsd ?: cat.defaultPriceUsd
+                )
             }
         }
 
+        val priceUsdCache = mutableMapOf<String, Double>()
+        val pricePkrCache = mutableMapOf<String, Long>()
+        TogetherNumberCategory.entries.forEach { cat ->
+            if (cat == TogetherNumberCategory.FREE) {
+                priceUsdCache[cat.name] = 0.0
+                pricePkrCache[cat.name] = 0L
+            } else {
+                val cfg = marketplaceDao.getPricing(cat.name)
+                priceUsdCache[cat.name] = cfg?.priceUsd ?: cat.defaultPriceUsd
+                pricePkrCache[cat.name] = cfg?.pricePkr?.takeIf { it > 0L } ?: cat.defaultPricePkr
+            }
+        }
+
+        // Seed primary country plus key international markets so PK/UK/US/SA coexist cleanly
+        val seedCountries = (listOf(CountryCodes.normalizeIso(primaryCountryIso)) + listOf("PK", "GB", "US", "SA")).distinct()
+        seedCountries.forEach { iso ->
+            ensureCountryCatalog(iso, priceUsdCache, pricePkrCache)
+        }
+
+        reclassifyExistingCatalog(priceUsdCache, pricePkrCache)
+    }
+
+    /**
+     * Ensures the curated 7-tier Free + Paid catalog exists for the requested country ISO.
+     */
+    suspend fun ensureCountryCatalog(
+        rawCountryIso: String,
+        priceUsdCache: Map<String, Double>? = null,
+        pricePkrCache: Map<String, Long>? = null
+    ) {
+        val country = CountryCodes.findByIso(rawCountryIso) ?: CountryCodes.defaultCountry
+        val resolvedUsd = priceUsdCache ?: TogetherNumberCategory.entries.associate { cat ->
+            cat.name to if (cat == TogetherNumberCategory.FREE) 0.0 else (marketplaceDao.getPricing(cat.name)?.priceUsd ?: cat.defaultPriceUsd)
+        }
+        val resolvedPkr = pricePkrCache ?: TogetherNumberCategory.entries.associate { cat ->
+            cat.name to if (cat == TogetherNumberCategory.FREE) 0L else (marketplaceDao.getPricing(cat.name)?.pricePkr?.takeIf { it > 0L } ?: cat.defaultPricePkr)
+        }
+        val existingCount = marketplaceDao.getListingsByCountry(country.iso).size
+        if (existingCount >= 40) return
+
         val entities = TogetherNumberEngine.generateAllSeedCatalog().map { c ->
+            val qId = CountryCodes.buildRegistryKey(country.iso, c.number)
             NumberMarketplaceEntity(
+                qualifiedId = qId,
                 number = c.number,
+                countryIso = country.iso,
+                countryDialCode = country.dialCode,
+                qualifiedDisplay = CountryCodes.formatQualified(country.iso, country.dialCode, c.number),
                 category = c.category.name,
                 differenceCount = c.differenceCount,
                 patternLabel = c.patternLabel,
-                priceUsd = priceCache[c.category.name] ?: c.defaultPriceUsd,
+                priceUsd = resolvedUsd[c.category.name] ?: c.defaultPriceUsd,
+                pricePkr = resolvedPkr[c.category.name] ?: c.defaultPricePkr,
                 status = "AVAILABLE"
             )
         }
         marketplaceDao.insertAllIgnore(entities)
-
-        // Reclassify existing rows in place while preserving ownership status & ownerUid.
-        reclassifyExistingCatalog(priceCache)
     }
 
-    suspend fun reclassifyExistingCatalog(priceCache: Map<String, Double>? = null) {
-        val resolvedPrices = priceCache ?: TogetherNumberCategory.entries.associate { cat ->
+    /**
+     * Reclassifies every existing marketplace row & account number into the 7-tier hierarchy
+     * while preserving ownership, country prefix, and ownerUid.
+     */
+    suspend fun reclassifyExistingCatalog(
+        priceUsdCache: Map<String, Double>? = null,
+        pricePkrCache: Map<String, Long>? = null
+    ) {
+        val resolvedUsd = priceUsdCache ?: TogetherNumberCategory.entries.associate { cat ->
             cat.name to if (cat == TogetherNumberCategory.FREE) 0.0 else (marketplaceDao.getPricing(cat.name)?.priceUsd ?: cat.defaultPriceUsd)
         }
+        val resolvedPkr = pricePkrCache ?: TogetherNumberCategory.entries.associate { cat ->
+            cat.name to if (cat == TogetherNumberCategory.FREE) 0L else (marketplaceDao.getPricing(cat.name)?.pricePkr?.takeIf { it > 0L } ?: cat.defaultPricePkr)
+        }
+
         val allExisting = marketplaceDao.getAllListingsSnapshot()
         for (row in allExisting) {
             if (!TogetherNumberEngine.isValidTenDigitNumber(row.number)) continue
+            val country = CountryCodes.findByIsoOrDial(row.countryIso, row.countryDialCode)
             val classified = TogetherNumberEngine.classify(row.number, forcePremiumTier = false)
-            val expectedPrice = resolvedPrices[classified.category.name] ?: classified.defaultPriceUsd
+            val expectedUsd = resolvedUsd[classified.category.name] ?: classified.defaultPriceUsd
+            val expectedPkr = resolvedPkr[classified.category.name] ?: classified.defaultPricePkr
+            val formatted = CountryCodes.formatQualified(country.iso, country.dialCode, row.number)
             val changed = row.category != classified.category.name ||
                 row.differenceCount != classified.differenceCount ||
                 row.patternLabel != classified.patternLabel ||
-                (classified.category == TogetherNumberCategory.FREE && row.priceUsd != 0.0)
+                row.qualifiedDisplay != formatted ||
+                row.pricePkr <= 0L && expectedPkr > 0L ||
+                (classified.category == TogetherNumberCategory.FREE && (row.priceUsd != 0.0 || row.pricePkr != 0L))
             if (changed) {
                 marketplaceDao.upsert(
                     row.copy(
+                        countryIso = country.iso,
+                        countryDialCode = country.dialCode,
+                        qualifiedDisplay = formatted,
                         category = classified.category.name,
                         differenceCount = classified.differenceCount,
                         patternLabel = classified.patternLabel,
-                        priceUsd = expectedPrice,
+                        priceUsd = expectedUsd,
+                        pricePkr = expectedPkr,
                         updatedAtMs = System.currentTimeMillis()
                     )
                 )
             }
         }
 
-        // Also migrate any local account's stored category label cleanly (without changing number or owner)
+        // Safely migrate local account category labels and country-qualified keys
         val accounts = accountDao.getAllAccounts()
         for (acc in accounts) {
             if (!TogetherNumberEngine.isValidTenDigitNumber(acc.togetherNumber)) continue
+            val country = CountryCodes.findByIsoOrDial(acc.togetherCountryIso, acc.togetherCountryDialCode)
             val classified = TogetherNumberEngine.classify(acc.togetherNumber, forcePremiumTier = false)
-            val mappedOld = TogetherNumberCategory.fromNameOrNormal(acc.togetherNumberCategory)
-            if (acc.togetherNumberCategory != mappedOld.name || acc.togetherNumberCategory != classified.category.name) {
+            val qualifiedKey = CountryCodes.buildRegistryKey(country.iso, acc.togetherNumber)
+            if (acc.togetherNumberCategory != classified.category.name ||
+                acc.togetherQualifiedNumber != qualifiedKey ||
+                acc.togetherCountryIso != country.iso ||
+                acc.togetherCountryDialCode != country.dialCode
+            ) {
                 accountDao.upsert(
                     acc.copy(
                         togetherNumberCategory = classified.category.name,
+                        togetherCountryIso = country.iso,
+                        togetherCountryDialCode = country.dialCode,
+                        togetherQualifiedNumber = qualifiedKey,
                         updatedAtMs = System.currentTimeMillis()
                     )
                 )
@@ -178,7 +256,8 @@ class TogetherNumberRepository(
 
     fun filterAndSortListings(
         listings: List<NumberMarketplaceEntity>,
-        takenNumbers: Set<String>,
+        takenQualifiedIds: Set<String>,
+        countryIsoFilter: String = "PK",
         rawQuery: String,
         tierFilter: NumberTierFilter,
         categoryFilter: String,
@@ -187,22 +266,17 @@ class TogetherNumberRepository(
         sortOption: NumberSortOption,
         pricingMap: Map<String, PricingConfigEntity>
     ): List<NumberMarketplaceEntity> {
+        val normIso = CountryCodes.normalizeIso(countryIsoFilter)
         val cleanQuery = TogetherNumberEngine.normalizeDigits(rawQuery).take(10)
         val filtered = listings.map { item ->
             val cat = TogetherNumberCategory.fromNameOrNormal(item.category)
-            val resolvedPrice = if (cat == TogetherNumberCategory.FREE) {
-                0.0
-            } else {
-                pricingMap[cat.name]?.priceUsd ?: item.priceUsd
-            }
-            val effectiveStatus = if (item.number in takenNumbers && item.status == "AVAILABLE") {
-                "SOLD"
-            } else {
-                item.status
-            }
-            item.copy(category = cat.name, priceUsd = resolvedPrice, status = effectiveStatus)
+            val resolvedUsd = if (cat == TogetherNumberCategory.FREE) 0.0 else (pricingMap[cat.name]?.priceUsd ?: item.priceUsd)
+            val resolvedPkr = if (cat == TogetherNumberCategory.FREE) 0L else (pricingMap[cat.name]?.pricePkr?.takeIf { it > 0L } ?: cat.defaultPricePkr)
+            val effectiveStatus = if (item.qualifiedId in takenQualifiedIds && item.status == "AVAILABLE") "SOLD" else item.status
+            item.copy(category = cat.name, priceUsd = resolvedUsd, pricePkr = resolvedPkr, status = effectiveStatus)
         }.filter { item ->
             val isFree = item.category == TogetherNumberCategory.FREE.name
+            val matchesCountry = CountryCodes.normalizeIso(item.countryIso) == normIso
             val matchesTier = when (tierFilter) {
                 NumberTierFilter.ALL -> true
                 NumberTierFilter.FREE -> isFree
@@ -217,116 +291,159 @@ class TogetherNumberRepository(
             val matchesAvailability = !onlyAvailable || item.status == "AVAILABLE"
             val matchesQuery = cleanQuery.isEmpty() || item.number.contains(cleanQuery)
             val matchesPrice = item.priceUsd >= priceRange.minUsd && item.priceUsd <= priceRange.maxUsd
-            matchesTier && matchesCategory && matchesAvailability && matchesQuery && matchesPrice
+            matchesCountry && matchesTier && matchesCategory && matchesAvailability && matchesQuery && matchesPrice
         }
 
         return when (sortOption) {
-            NumberSortOption.PRICE_ASC -> filtered.sortedWith(compareBy<NumberMarketplaceEntity> { it.priceUsd }.thenBy { it.number })
-            NumberSortOption.PRICE_DESC -> filtered.sortedWith(compareByDescending<NumberMarketplaceEntity> { it.priceUsd }.thenBy { it.number })
+            NumberSortOption.PRICE_ASC -> filtered.sortedWith(compareBy<NumberMarketplaceEntity> { it.pricePkr }.thenBy { it.priceUsd }.thenBy { it.number })
+            NumberSortOption.PRICE_DESC -> filtered.sortedWith(compareByDescending<NumberMarketplaceEntity> { it.pricePkr }.thenByDescending { it.priceUsd }.thenBy { it.number })
             NumberSortOption.PATTERN -> filtered.sortedWith(compareBy<NumberMarketplaceEntity> { it.differenceCount }.thenBy { it.number })
         }
     }
 
-    suspend fun checkLiveAvailability(raw: String): NumberAvailabilityResult {
-        val digits = TogetherNumberEngine.normalizeDigits(raw)
+    /**
+     * Live backend availability check for a 10-digit Together Number under [countryIso].
+     * Always classifies using the 7-tier engine (so `0000000000` is strictly DIAMOND PRO MAX
+     * and `1111111111`..`9999999999` are strictly SUPER DIAMOND).
+     */
+    suspend fun checkLiveAvailability(
+        raw: String,
+        countryIso: String = "PK"
+    ): NumberAvailabilityResult {
+        val country = CountryCodes.findByIso(countryIso) ?: CountryCodes.defaultCountry
+        val parsed = CountryCodes.parseQualifiedInput(raw)
+        val effectiveCountry = if (parsed != null) {
+            CountryCodes.findByIsoOrDial(parsed.countryIso, parsed.dialCode)
+        } else {
+            country
+        }
+        val digits = parsed?.digits ?: TogetherNumberEngine.normalizeDigits(raw)
+        val qualifiedId = CountryCodes.buildRegistryKey(effectiveCountry.iso, digits)
+        val formatted = CountryCodes.formatQualified(effectiveCountry.iso, effectiveCountry.dialCode, digits)
+
         if (!TogetherNumberEngine.isValidTenDigitNumber(digits)) {
             return NumberAvailabilityResult(
                 number = digits,
+                countryIso = effectiveCountry.iso,
+                countryDialCode = effectiveCountry.dialCode,
+                qualifiedId = qualifiedId,
+                qualifiedDisplay = formatted,
                 valid = false,
                 available = false,
                 category = TogetherNumberCategory.FREE,
                 differenceCount = -1,
                 patternLabel = "Invalid format",
                 priceUsd = 0.0,
+                pricePkr = 0L,
                 isFree = true,
                 status = "INVALID",
-                message = "Enter a valid 10-digit number (cannot start with 0)."
+                message = "Enter a valid 10-digit number (0000000000 is reserved for DIAMOND PRO MAX; other numbers cannot start with 0)."
             )
         }
 
         val classification = TogetherNumberEngine.classify(digits, forcePremiumTier = false)
-        val configuredPrice = if (classification.category == TogetherNumberCategory.FREE) {
-            0.0
-        } else {
-            marketplaceDao.getPricing(classification.category.name)?.priceUsd
-                ?: classification.defaultPriceUsd
-        }
+        val pricingCfg = if (classification.category == TogetherNumberCategory.FREE) null else marketplaceDao.getPricing(classification.category.name)
+        val configuredUsd = if (classification.category == TogetherNumberCategory.FREE) 0.0 else (pricingCfg?.priceUsd ?: classification.defaultPriceUsd)
+        val configuredPkr = if (classification.category == TogetherNumberCategory.FREE) 0L else (pricingCfg?.pricePkr?.takeIf { it > 0L } ?: classification.defaultPricePkr)
+        val isFree = classification.category == TogetherNumberCategory.FREE
+        val priceLabel = TogetherNumberEngine.formatPkrOrFree(configuredPkr, classification.category)
 
-        // 1. Check local account ownership
-        val localOwner = accountDao.getByTogetherNumber(digits)
+        // 1. Check local account ownership under THIS exact country-qualified ID
+        val localOwner = accountDao.getByQualifiedTogetherNumber(qualifiedId)
         if (localOwner != null) {
-            marketplaceDao.syncRemoteStatus(digits, "SOLD", localOwner.uid, configuredPrice)
+            marketplaceDao.syncRemoteStatus(qualifiedId, "SOLD", localOwner.uid, configuredUsd, configuredPkr)
             return NumberAvailabilityResult(
                 number = digits,
+                countryIso = effectiveCountry.iso,
+                countryDialCode = effectiveCountry.dialCode,
+                qualifiedId = qualifiedId,
+                qualifiedDisplay = formatted,
                 valid = true,
                 available = false,
                 category = classification.category,
                 differenceCount = classification.differenceCount,
                 patternLabel = classification.patternLabel,
-                priceUsd = configuredPrice,
-                isFree = classification.category == TogetherNumberCategory.FREE,
+                priceUsd = configuredUsd,
+                pricePkr = configuredPkr,
+                isFree = isFree,
                 status = "OWNED",
-                message = "Unavailable — already owned by @${localOwner.username} (${classification.category.displayName} • ${TogetherNumberEngine.formatUsdOrFree(configuredPrice, classification.category)})."
+                message = "Unavailable — $formatted is already owned by @${localOwner.username} (${classification.category.displayName})."
             )
         }
 
-        // 2. Check remote named Firestore DB when Firebase Auth session is active
+        // 2. Check authoritative Firestore named database registry
         val remoteCheck = runCatching {
             if (Firebase.auth.currentUser == null) return@runCatching null
             val fs = namedFirestore() ?: return@runCatching null
-            val assignedSnap = fs.collection("together_numbers").document(digits).get().await()
+            val assignedSnap = fs.collection("together_numbers").document(qualifiedId).get().await()
             if (assignedSnap.exists()) {
                 val remoteOwner = assignedSnap.getString("ownerUid").orEmpty()
-                val remoteCat = classification.category
-                marketplaceDao.syncRemoteStatus(digits, "SOLD", remoteOwner, configuredPrice)
+                val remoteStatus = assignedSnap.getString("status") ?: "SOLD"
+                val myFbUid = Firebase.auth.currentUser?.uid.orEmpty()
+                marketplaceDao.syncRemoteStatus(qualifiedId, remoteStatus, remoteOwner, configuredUsd, configuredPkr)
                 return@runCatching NumberAvailabilityResult(
                     number = digits,
+                    countryIso = effectiveCountry.iso,
+                    countryDialCode = effectiveCountry.dialCode,
+                    qualifiedId = qualifiedId,
+                    qualifiedDisplay = formatted,
                     valid = true,
-                    available = false,
-                    category = remoteCat,
+                    available = remoteStatus == "AVAILABLE",
+                    category = classification.category,
                     differenceCount = classification.differenceCount,
                     patternLabel = classification.patternLabel,
-                    priceUsd = configuredPrice,
-                    isFree = remoteCat == TogetherNumberCategory.FREE,
-                    status = "SOLD",
-                    message = "Unavailable — already assigned on TOGETHER (${remoteCat.displayName})."
+                    priceUsd = configuredUsd,
+                    pricePkr = configuredPkr,
+                    isFree = isFree,
+                    status = if (remoteOwner == myFbUid && remoteStatus != "AVAILABLE") "OWNED" else remoteStatus,
+                    message = if (remoteStatus == "AVAILABLE") {
+                        "Available: $formatted • ${classification.category.displayName} • $priceLabel"
+                    } else {
+                        "Unavailable ($remoteStatus): $formatted is permanently registered (${classification.category.displayName})."
+                    }
                 )
             }
-            val marketSnap = fs.collection("number_marketplace").document(digits).get().await()
+            val marketSnap = fs.collection("number_marketplace").document(qualifiedId).get().await()
             if (marketSnap.exists()) {
                 val remoteStatus = marketSnap.getString("status") ?: "AVAILABLE"
-                val remoteCat = classification.category
-                val remotePrice = if (remoteCat == TogetherNumberCategory.FREE) {
-                    0.0
-                } else {
-                    marketSnap.getDouble("priceUsd") ?: configuredPrice
-                }
+                val remoteUsd = if (isFree) 0.0 else (marketSnap.getDouble("priceUsd") ?: configuredUsd)
+                val remotePkr = if (isFree) 0L else (marketSnap.getLong("pricePkr") ?: configuredPkr)
                 val remoteOwner = marketSnap.getString("ownerUid").orEmpty()
                 val updated = NumberMarketplaceEntity(
+                    qualifiedId = qualifiedId,
                     number = digits,
-                    category = remoteCat.name,
+                    countryIso = effectiveCountry.iso,
+                    countryDialCode = effectiveCountry.dialCode,
+                    qualifiedDisplay = formatted,
+                    category = classification.category.name,
                     differenceCount = classification.differenceCount,
                     patternLabel = classification.patternLabel,
-                    priceUsd = remotePrice,
+                    priceUsd = remoteUsd,
+                    pricePkr = remotePkr,
                     status = remoteStatus,
                     ownerUid = remoteOwner
                 )
                 marketplaceDao.upsert(updated)
-                val priceLabel = TogetherNumberEngine.formatUsdOrFree(updated.priceUsd, remoteCat)
+                val pText = TogetherNumberEngine.formatPkrOrFree(remotePkr, classification.category)
                 return@runCatching NumberAvailabilityResult(
                     number = digits,
+                    countryIso = effectiveCountry.iso,
+                    countryDialCode = effectiveCountry.dialCode,
+                    qualifiedId = qualifiedId,
+                    qualifiedDisplay = formatted,
                     valid = true,
                     available = remoteStatus == "AVAILABLE",
-                    category = remoteCat,
+                    category = classification.category,
                     differenceCount = updated.differenceCount,
                     patternLabel = updated.patternLabel,
                     priceUsd = updated.priceUsd,
-                    isFree = remoteCat == TogetherNumberCategory.FREE,
+                    pricePkr = updated.pricePkr,
+                    isFree = isFree,
                     status = remoteStatus,
                     message = if (remoteStatus == "AVAILABLE") {
-                        "Available: ${remoteCat.displayName} • $priceLabel${if (remoteCat == TogetherNumberCategory.FREE) "" else " USD"}"
+                        "Available: $formatted • ${classification.category.displayName} • $pText"
                     } else {
-                        "Unavailable ($remoteStatus): ${remoteCat.displayName} • $priceLabel"
+                        "Unavailable ($remoteStatus): $formatted • ${classification.category.displayName} • $pText"
                     },
                     listing = updated
                 )
@@ -336,84 +453,139 @@ class TogetherNumberRepository(
 
         if (remoteCheck != null) return remoteCheck
 
-        // 3. Check local Room catalog
-        val listing = marketplaceDao.getListing(digits)
+        // 3. Check local Room catalog under exact country-qualified ID
+        val listing = marketplaceDao.getListingByQualifiedId(qualifiedId)
         if (listing != null) {
-            val cat = classification.category
-            val resolvedPrice = if (cat == TogetherNumberCategory.FREE) {
-                0.0
-            } else {
-                marketplaceDao.getPricing(cat.name)?.priceUsd ?: listing.priceUsd
-            }
-            val priceText = TogetherNumberEngine.formatUsdOrFree(resolvedPrice, cat)
             val isAvail = listing.status == "AVAILABLE"
             val updatedListing = listing.copy(
-                category = cat.name,
+                countryIso = effectiveCountry.iso,
+                countryDialCode = effectiveCountry.dialCode,
+                qualifiedDisplay = formatted,
+                category = classification.category.name,
                 differenceCount = classification.differenceCount,
                 patternLabel = classification.patternLabel,
-                priceUsd = resolvedPrice
+                priceUsd = configuredUsd,
+                pricePkr = configuredPkr
             )
             return NumberAvailabilityResult(
                 number = digits,
+                countryIso = effectiveCountry.iso,
+                countryDialCode = effectiveCountry.dialCode,
+                qualifiedId = qualifiedId,
+                qualifiedDisplay = formatted,
                 valid = true,
                 available = isAvail,
-                category = cat,
+                category = classification.category,
                 differenceCount = classification.differenceCount,
                 patternLabel = classification.patternLabel,
-                priceUsd = resolvedPrice,
-                isFree = cat == TogetherNumberCategory.FREE,
+                priceUsd = configuredUsd,
+                pricePkr = configuredPkr,
+                isFree = isFree,
                 status = listing.status,
                 message = if (isAvail) {
-                    "Available: ${cat.displayName} • $priceText${if (cat == TogetherNumberCategory.FREE) "" else " USD"} (${classification.patternLabel})"
+                    "Available: $formatted • ${classification.category.displayName} • $priceLabel (${classification.patternLabel})"
                 } else {
-                    "Status: ${listing.status} • ${cat.displayName} • $priceText"
+                    "Status: ${listing.status} • $formatted • ${classification.category.displayName} • $priceLabel"
                 },
                 listing = updatedListing
             )
         }
 
-        val isFree = classification.category == TogetherNumberCategory.FREE
-        val priceText = TogetherNumberEngine.formatUsdOrFree(configuredPrice, classification.category)
+        // Dynamic valid 10-digit pattern not yet seeded in local catalog — treat as available to list/select for FREE or premium quote
+        val virtualListing = NumberMarketplaceEntity(
+            qualifiedId = qualifiedId,
+            number = digits,
+            countryIso = effectiveCountry.iso,
+            countryDialCode = effectiveCountry.dialCode,
+            qualifiedDisplay = formatted,
+            category = classification.category.name,
+            differenceCount = classification.differenceCount,
+            patternLabel = classification.patternLabel,
+            priceUsd = configuredUsd,
+            pricePkr = configuredPkr,
+            status = "AVAILABLE"
+        )
         return NumberAvailabilityResult(
             number = digits,
+            countryIso = effectiveCountry.iso,
+            countryDialCode = effectiveCountry.dialCode,
+            qualifiedId = qualifiedId,
+            qualifiedDisplay = formatted,
             valid = true,
-            available = false,
+            available = true,
             category = classification.category,
             differenceCount = classification.differenceCount,
             patternLabel = classification.patternLabel,
-            priceUsd = configuredPrice,
+            priceUsd = configuredUsd,
+            pricePkr = configuredPkr,
             isFree = isFree,
-            status = "UNLISTED",
-            message = "Not currently listed in catalog • Classified ${classification.category.displayName} (${classification.patternLabel}) • $priceText${if (isFree) "" else " USD"}"
+            status = "AVAILABLE",
+            message = "Available: $formatted • ${classification.category.displayName} • $priceLabel (${classification.patternLabel})",
+            listing = virtualListing
         )
     }
 
     suspend fun atomicReserveOrClaim(
         number: String,
+        countryIso: String = "PK",
         targetStatus: String,
-        ownerUid: String
+        ownerUid: String,
+        assignmentType: String = "",
+        paymentVerified: Boolean = false
     ): NumberMarketplaceEntity? {
+        val country = CountryCodes.findByIso(countryIso) ?: CountryCodes.defaultCountry
         val clean = TogetherNumberEngine.normalizeDigits(number)
         if (!TogetherNumberEngine.isValidTenDigitNumber(clean)) return null
-        if (accountDao.getByTogetherNumber(clean) != null) return null
-        val existing = marketplaceDao.getListing(clean) ?: return null
+        val qualifiedId = CountryCodes.buildRegistryKey(country.iso, clean)
+        if (accountDao.getByQualifiedTogetherNumber(qualifiedId) != null) return null
+
+        // Ensure listing row exists for dynamic valid searches before atomic UPDATE
+        var existing = marketplaceDao.getListingByQualifiedId(qualifiedId)
+        if (existing == null) {
+            val classified = TogetherNumberEngine.classify(clean, forcePremiumTier = false)
+            val cfg = if (classified.category == TogetherNumberCategory.FREE) null else marketplaceDao.getPricing(classified.category.name)
+            existing = NumberMarketplaceEntity(
+                qualifiedId = qualifiedId,
+                number = clean,
+                countryIso = country.iso,
+                countryDialCode = country.dialCode,
+                qualifiedDisplay = CountryCodes.formatQualified(country.iso, country.dialCode, clean),
+                category = classified.category.name,
+                differenceCount = classified.differenceCount,
+                patternLabel = classified.patternLabel,
+                priceUsd = if (classified.category == TogetherNumberCategory.FREE) 0.0 else (cfg?.priceUsd ?: classified.defaultPriceUsd),
+                pricePkr = if (classified.category == TogetherNumberCategory.FREE) 0L else (cfg?.pricePkr?.takeIf { it > 0L } ?: classified.defaultPricePkr),
+                status = "AVAILABLE"
+            )
+            marketplaceDao.insertAllIgnore(listOf(existing))
+        }
         if (existing.status != "AVAILABLE") return null
+
         val rowsUpdated = marketplaceDao.claimIfAvailable(
-            number = clean,
+            qualifiedId = qualifiedId,
             newStatus = targetStatus,
-            ownerUid = ownerUid
+            ownerUid = ownerUid,
+            assignmentType = assignmentType,
+            paymentVerified = paymentVerified
         )
         return if (rowsUpdated == 1) {
-            marketplaceDao.getListing(clean)
+            marketplaceDao.getListingByQualifiedId(qualifiedId)
         } else {
             null
         }
     }
 
+    /**
+     * Reserves a Paid Premium Together Number (including SILVER, GOLD, PLATINUM, DIAMOND,
+     * SUPER DIAMOND PKR 150,000, and DIAMOND PRO MAX 0000000000 PKR 500,000) via an atomic
+     * check-and-reserve flow. Ownership transfers only after payment verification.
+     */
     suspend fun submitPremiumPurchaseOrder(
         buyerUid: String,
-        number: String
+        number: String,
+        countryIso: String = "PK"
     ): Result<NumberOrderEntity> {
+        val country = CountryCodes.findByIso(countryIso) ?: CountryCodes.defaultCountry
         val clean = TogetherNumberEngine.normalizeDigits(number)
         if (!TogetherNumberEngine.isValidTenDigitNumber(clean)) {
             return Result.failure(IllegalArgumentException("Invalid 10-digit Together Number."))
@@ -421,119 +593,307 @@ class TogetherNumberRepository(
         val account = accountDao.getAccount(buyerUid)
             ?: return Result.failure(IllegalStateException("Account not found."))
 
-        val check = checkLiveAvailability(clean)
+        val check = checkLiveAvailability(clean, country.iso)
         if (!check.available || check.listing == null) {
             return Result.failure(IllegalStateException(check.message.ifBlank { "This number is no longer available." }))
         }
-        val listing = check.listing
-        if (TogetherNumberCategory.fromNameOrNormal(listing.category) == TogetherNumberCategory.FREE) {
-            return Result.failure(IllegalArgumentException("This is a Free number — use Claim instead of Purchase."))
+        val cat = check.category
+        if (cat == TogetherNumberCategory.FREE) {
+            return Result.failure(IllegalArgumentException("This is a Free number — select Claim Free instead of Purchase."))
+        }
+
+        val qualifiedId = CountryCodes.buildRegistryKey(country.iso, clean)
+        val orderId = "ord_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+
+        // Attempt authoritative Firestore transaction when signed into Firebase Auth
+        val fbUid = currentFirebaseUid()
+        val fs = namedFirestore()
+        if (fs != null && !fbUid.isNullOrBlank()) {
+            val txError = runCatching {
+                fs.runTransaction { tx ->
+                    val regRef = fs.collection("together_numbers").document(qualifiedId)
+                    val regSnap = tx.get(regRef)
+                    if (regSnap.exists()) {
+                        val existingStatus = regSnap.getString("status") ?: "SOLD"
+                        if (existingStatus != "AVAILABLE") {
+                            throw IllegalStateException("This number was just reserved or claimed by another user.")
+                        }
+                    }
+                    val orderRef = fs.collection("number_orders").document(orderId)
+                    tx.set(
+                        orderRef,
+                        hashMapOf<String, Any>(
+                            "orderId" to orderId,
+                            "qualifiedId" to qualifiedId,
+                            "countryIso" to country.iso,
+                            "countryDialCode" to country.dialCode,
+                            "number" to clean,
+                            "category" to cat.name,
+                            "priceUsd" to check.priceUsd,
+                            "pricePkr" to check.pricePkr,
+                            "buyerUid" to fbUid,
+                            "status" to "PENDING_VERIFICATION",
+                            "paymentMethod" to "GOOGLE_PLAY_BILLING",
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    null
+                }.await()
+            }.exceptionOrNull()
+            if (txError is IllegalStateException) {
+                return Result.failure(txError)
+            }
         }
 
         val reserved = atomicReserveOrClaim(
             number = clean,
+            countryIso = country.iso,
             targetStatus = "RESERVED",
-            ownerUid = buyerUid
+            ownerUid = buyerUid,
+            assignmentType = "PURCHASE",
+            paymentVerified = false
         ) ?: return Result.failure(IllegalStateException("This number was just reserved or claimed by another user."))
 
-        val cat = TogetherNumberCategory.fromNameOrNormal(reserved.category)
-        val resolvedPrice = marketplaceDao.getPricing(cat.name)?.priceUsd ?: reserved.priceUsd
         val order = NumberOrderEntity(
-            orderId = "ord_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+            orderId = orderId,
+            qualifiedId = reserved.qualifiedId,
             number = reserved.number,
+            countryIso = country.iso,
+            countryDialCode = country.dialCode,
             category = cat.name,
-            priceUsd = resolvedPrice,
+            priceUsd = check.priceUsd,
+            pricePkr = check.pricePkr,
             buyerUid = buyerUid,
             buyerUsername = account.username,
             status = "PENDING_VERIFICATION",
             paymentMethod = "GOOGLE_PLAY_BILLING",
-            verificationNote = "Order queued. Connect Google Play Billing + backend verification to complete payment & ownership transfer."
+            verificationNote = "Reserved pending payment verification (${TogetherNumberEngine.formatPkr(check.pricePkr)} / ${TogetherNumberEngine.formatUsd(check.priceUsd)} USD)."
         )
         marketplaceDao.upsertOrder(order)
+        recordOwnershipHistory(
+            qualifiedId = reserved.qualifiedId,
+            countryIso = country.iso,
+            number = reserved.number,
+            category = cat.name,
+            previousOwnerUid = "",
+            newOwnerUid = buyerUid,
+            action = "RESERVED",
+            assignmentType = "PURCHASE",
+            paymentVerified = false,
+            note = "Order $orderId created (${TogetherNumberEngine.formatPkr(check.pricePkr)})."
+        )
         return Result.success(order)
     }
 
+    /**
+     * Atomically claims a FREE Together Number under [countryIso]:
+     *   1. Re-checks live availability on Firestore + Room.
+     *   2. Executes Firestore `runTransaction` on `together_numbers/{countryIso}_{digits}` +
+     *      writes `number_ownership_history` audit entry + updates `users/{fbUid}`.
+     *   3. Claims atomically in Room & updates local account identity immediately.
+     */
     suspend fun claimFreeNormalNumber(
         accountUid: String,
-        number: String
+        number: String,
+        countryIso: String = "PK"
     ): Result<NumberMarketplaceEntity> {
+        val country = CountryCodes.findByIso(countryIso) ?: CountryCodes.defaultCountry
         val clean = TogetherNumberEngine.normalizeDigits(number)
-        val check = checkLiveAvailability(clean)
+        val check = checkLiveAvailability(clean, country.iso)
         if (!check.available || check.listing == null) {
             return Result.failure(IllegalStateException(check.message.ifBlank { "Number is not available." }))
         }
-        val cat = TogetherNumberCategory.fromNameOrNormal(check.listing.category)
+        val cat = check.category
         if (cat != TogetherNumberCategory.FREE) {
-            return Result.failure(IllegalArgumentException("Paid numbers require purchase verification."))
+            return Result.failure(IllegalArgumentException("Paid numbers (${cat.displayName} • ${TogetherNumberEngine.formatPkr(check.pricePkr)}) require purchase verification."))
         }
+
+        val qualifiedId = CountryCodes.buildRegistryKey(country.iso, clean)
+        val formatted = CountryCodes.formatQualified(country.iso, country.dialCode, clean)
+        val fbUid = currentFirebaseUid()
+        val fs = namedFirestore()
+
+        // Authoritative global uniqueness lock in Firestore transaction
+        if (fs != null && !fbUid.isNullOrBlank()) {
+            val remoteTxErr = runCatching {
+                fs.runTransaction { tx ->
+                    val regRef = fs.collection("together_numbers").document(qualifiedId)
+                    val regSnap = tx.get(regRef)
+                    if (regSnap.exists()) {
+                        val existingOwner = regSnap.getString("ownerUid").orEmpty()
+                        val existingStatus = regSnap.getString("status") ?: "SOLD"
+                        if (existingStatus != "AVAILABLE" && existingOwner != fbUid) {
+                            throw IllegalStateException("Sorry, $formatted was just claimed by another user.")
+                        }
+                    }
+                    val histId = "evt_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+                    val histRef = fs.collection("number_ownership_history").document(histId)
+                    val userRef = fs.collection("users").document(fbUid)
+                    tx.set(
+                        regRef,
+                        hashMapOf<String, Any>(
+                            "qualifiedId" to qualifiedId,
+                            "countryIso" to country.iso,
+                            "countryDialCode" to country.dialCode,
+                            "qualifiedDisplay" to formatted,
+                            "number" to clean,
+                            "category" to TogetherNumberCategory.FREE.name,
+                            "status" to "SOLD",
+                            "ownerUid" to fbUid,
+                            "assignmentType" to "FREE_CLAIM",
+                            "paymentVerified" to true,
+                            "assignedAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    tx.set(
+                        histRef,
+                        hashMapOf<String, Any>(
+                            "eventId" to histId,
+                            "qualifiedId" to qualifiedId,
+                            "countryIso" to country.iso,
+                            "number" to clean,
+                            "category" to TogetherNumberCategory.FREE.name,
+                            "previousOwnerUid" to "",
+                            "newOwnerUid" to fbUid,
+                            "action" to "CLAIMED_FREE",
+                            "assignmentType" to "FREE_CLAIM",
+                            "paymentVerified" to true,
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    tx.set(
+                        userRef,
+                        mapOf(
+                            "togetherNumber" to clean,
+                            "togetherNumberCategory" to TogetherNumberCategory.FREE.name,
+                            "togetherCountryIso" to country.iso,
+                            "togetherCountryDialCode" to country.dialCode,
+                            "togetherQualifiedNumber" to qualifiedId,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        ),
+                        SetOptions.merge()
+                    )
+                    null
+                }.await()
+            }.exceptionOrNull()
+            if (remoteTxErr is IllegalStateException) {
+                return Result.failure(remoteTxErr)
+            }
+        }
+
         val claimed = atomicReserveOrClaim(
             number = clean,
+            countryIso = country.iso,
             targetStatus = "SOLD",
-            ownerUid = accountUid
+            ownerUid = accountUid,
+            assignmentType = "FREE_CLAIM",
+            paymentVerified = true
         ) ?: return Result.failure(IllegalStateException("This free number was just claimed by another user."))
 
         val account = accountDao.getAccount(accountUid)
+        val previousQualified = account?.togetherQualifiedNumber.orEmpty()
         if (account != null) {
-            val previousNumber = account.togetherNumber
             accountDao.upsert(
                 account.copy(
                     togetherNumber = claimed.number,
                     togetherNumberCategory = TogetherNumberCategory.FREE.name,
+                    togetherCountryIso = country.iso,
+                    togetherCountryDialCode = country.dialCode,
+                    togetherQualifiedNumber = claimed.qualifiedId,
                     updatedAtMs = System.currentTimeMillis()
                 )
             )
             // Release previous FREE catalog listing owned by this account
-            if (previousNumber.isNotBlank() && previousNumber != claimed.number) {
-                val prev = marketplaceDao.getListing(previousNumber)
+            if (previousQualified.isNotBlank() && previousQualified != claimed.qualifiedId) {
+                val prev = marketplaceDao.getListingByQualifiedId(previousQualified)
                 val prevCat = prev?.let { TogetherNumberCategory.fromNameOrNormal(it.category) }
                 if (prev != null && prevCat == TogetherNumberCategory.FREE && prev.ownerUid == accountUid) {
-                    marketplaceDao.syncRemoteStatus(previousNumber, "AVAILABLE", "", 0.0)
+                    marketplaceDao.syncRemoteStatus(previousQualified, "AVAILABLE", "", 0.0, 0L)
                 }
             }
         }
-        // Best-effort sync to named Firestore DB when authenticated
-        runCatching {
-            val fs = namedFirestore()
-            val fbUid = Firebase.auth.currentUser?.uid
-            if (fs != null && fbUid != null) {
-                fs.collection("users").document(fbUid)
-                    .update(
-                        mapOf(
-                            "togetherNumber" to claimed.number,
-                            "togetherNumberCategory" to TogetherNumberCategory.FREE.name
-                        )
-                    )
-                    .await()
-            }
-        }
+
+        recordOwnershipHistory(
+            qualifiedId = claimed.qualifiedId,
+            countryIso = country.iso,
+            number = claimed.number,
+            category = TogetherNumberCategory.FREE.name,
+            previousOwnerUid = "",
+            newOwnerUid = accountUid,
+            action = "CLAIMED_FREE",
+            assignmentType = "FREE_CLAIM",
+            paymentVerified = true,
+            note = "Claimed $formatted (FREE)"
+        )
         return Result.success(claimed)
     }
 
-    suspend fun refreshRemoteCatalogStatuses() {
+    private suspend fun recordOwnershipHistory(
+        qualifiedId: String,
+        countryIso: String,
+        number: String,
+        category: String,
+        previousOwnerUid: String,
+        newOwnerUid: String,
+        action: String,
+        assignmentType: String,
+        paymentVerified: Boolean,
+        note: String
+    ) {
+        marketplaceDao.insertOwnershipHistory(
+            NumberOwnershipHistoryEntity(
+                eventId = "evt_${UUID.randomUUID().toString().replace("-", "").take(16)}",
+                qualifiedId = qualifiedId,
+                countryIso = countryIso,
+                number = number,
+                category = category,
+                previousOwnerUid = previousOwnerUid,
+                newOwnerUid = newOwnerUid,
+                action = action,
+                assignmentType = assignmentType,
+                paymentVerified = paymentVerified,
+                note = note
+            )
+        )
+    }
+
+    suspend fun refreshRemoteCatalogStatuses(countryIso: String? = null) {
         runCatching {
             if (Firebase.auth.currentUser == null) return
             val fs = namedFirestore() ?: return
-            val snap = fs.collection("number_marketplace")
-                .limit(100)
-                .get()
-                .await()
+            val baseQuery = if (!countryIso.isNullOrBlank()) {
+                fs.collection("number_marketplace")
+                    .whereEqualTo("countryIso", CountryCodes.normalizeIso(countryIso))
+                    .limit(100)
+            } else {
+                fs.collection("number_marketplace").limit(100)
+            }
+            val snap = baseQuery.get().await()
             val updates = snap.documents.mapNotNull { doc ->
-                val num = doc.id
-                if (!TogetherNumberEngine.isValidTenDigitNumber(num)) return@mapNotNull null
-                val classified = TogetherNumberEngine.classify(num, forcePremiumTier = false)
+                val rawNum = doc.getString("number") ?: doc.id.substringAfter('_', doc.id)
+                if (!TogetherNumberEngine.isValidTenDigitNumber(rawNum)) return@mapNotNull null
+                val iso = doc.getString("countryIso")
+                    ?: doc.id.substringBefore('_', "PK").takeIf { it.length == 2 }
+                    ?: "PK"
+                val country = CountryCodes.findByIso(iso) ?: CountryCodes.defaultCountry
+                val qId = CountryCodes.buildRegistryKey(country.iso, rawNum)
+                val classified = TogetherNumberEngine.classify(rawNum, forcePremiumTier = false)
                 val status = doc.getString("status") ?: "AVAILABLE"
-                val price = if (classified.category == TogetherNumberCategory.FREE) {
-                    0.0
-                } else {
-                    doc.getDouble("priceUsd") ?: classified.defaultPriceUsd
-                }
+                val priceUsd = if (classified.category == TogetherNumberCategory.FREE) 0.0 else (doc.getDouble("priceUsd") ?: classified.defaultPriceUsd)
+                val pricePkr = if (classified.category == TogetherNumberCategory.FREE) 0L else (doc.getLong("pricePkr") ?: classified.defaultPricePkr)
                 val ownerUid = doc.getString("ownerUid").orEmpty()
                 NumberMarketplaceEntity(
-                    number = num,
+                    qualifiedId = qId,
+                    number = rawNum,
+                    countryIso = country.iso,
+                    countryDialCode = country.dialCode,
+                    qualifiedDisplay = CountryCodes.formatQualified(country.iso, country.dialCode, rawNum),
                     category = classified.category.name,
                     differenceCount = classified.differenceCount,
                     patternLabel = classified.patternLabel,
-                    priceUsd = price,
+                    priceUsd = priceUsd,
+                    pricePkr = pricePkr,
                     status = status,
                     ownerUid = ownerUid
                 )

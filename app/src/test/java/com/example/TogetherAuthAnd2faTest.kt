@@ -200,13 +200,13 @@ class TogetherAuthAnd2faTest {
             username = "vipuser",
             password = "VipPassword!",
             selectedTogetherNumber = "9999999999",
-            selectedCategory = TogetherNumberCategory.GOLDEN,
-            premiumPriceUsd = 180.77
+            selectedCategory = TogetherNumberCategory.SUPER_DIAMOND,
+            premiumPriceUsd = 540.00
         ).getOrThrow()
 
         val orders = db.numberMarketplaceDao().observeOrdersForUser(acc.uid)
         assertNotNull(orders)
-        assertEquals("GOLDEN", acc.togetherNumberCategory)
+        assertEquals("SUPER_DIAMOND", acc.togetherNumberCategory)
     }
 
     @Test

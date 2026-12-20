@@ -198,11 +198,10 @@ fun TogetherNumberFilterControls(
                     val label = if (cat == "ALL") {
                         "All Categories"
                     } else if (cat == TogetherNumberCategory.FREE.name || cat == "NORMAL") {
-                        "Free ($0.00)"
+                        "Free (PKR 0)"
                     } else {
                         val resolved = TogetherNumberCategory.fromNameOrNormal(cat)
-                        val price = priceMap[resolved.name] ?: resolved.defaultPriceUsd
-                        "${resolved.displayName} ${TogetherNumberEngine.formatUsd(price)}"
+                        "${resolved.displayName} (${TogetherNumberEngine.formatPkr(resolved.defaultPricePkr)})"
                     }
                     FilterChip(
                         selected = selectedCategory == cat,
@@ -288,7 +287,7 @@ fun LiveAvailabilityBanner(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (result.valid) TogetherNumberEngine.formatDisplay(result.number) else "Invalid Number",
+                    text = if (result.valid) result.qualifiedDisplay.ifBlank { TogetherNumberEngine.formatDisplay(result.number) } else "Invalid Number",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold
                 )
@@ -303,8 +302,9 @@ fun LiveAvailabilityBanner(
                 color = accent
             )
             if (result.valid) {
+                val pkrText = if (result.isFree) "FREE (PKR 0)" else "${TogetherNumberEngine.formatPkr(result.pricePkr)} / ${TogetherNumberEngine.formatUsd(result.priceUsd)} USD"
                 Text(
-                    text = "${result.category.displayName} • ${if (result.isFree) "FREE ($0.00)" else "PAID (${TogetherNumberEngine.formatUsd(result.priceUsd)} USD)"} • ${result.patternLabel}",
+                    text = "${result.category.displayName} • $pkrText • ${result.patternLabel}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -323,23 +323,29 @@ fun LiveAvailabilityBanner(
 }
 
 /**
- * Unified result card showing Together Number, Category, exact USD Price, Free/Paid status,
- * Availability status, and Select/Claim/Purchase action.
+ * Unified result card showing country-qualified Together Number, Category, exact PKR & USD Price,
+ * Free/Paid status, Availability status, and duplicate-tap-safe SELECT / Claim / Purchase action.
  */
 @Composable
 fun TogetherNumberResultCard(
     item: NumberMarketplaceEntity,
     displayPriceUsd: Double,
+    displayPricePkr: Long = item.pricePkr,
     selected: Boolean = false,
+    isLoading: Boolean = false,
     actionLabel: String,
     onActionClick: () -> Unit,
     testTag: String
 ) {
     val cat = TogetherNumberCategory.fromNameOrNormal(item.category)
     val isFree = cat == TogetherNumberCategory.FREE || displayPriceUsd <= 0.0
+    val resolvedPkr = if (isFree) 0L else displayPricePkr.takeIf { it > 0L } ?: cat.defaultPricePkr
     val accent = parseHexColorSafe(cat.badgeColorHex, ElectricIndigo)
     val isAvailable = item.status == "AVAILABLE"
     val borderColor = if (selected) EmeraldLive else accent.copy(alpha = 0.55f)
+    val displayNumber = item.qualifiedDisplay.ifBlank {
+        com.example.core.CountryCodes.formatQualified(item.countryIso, item.countryDialCode, item.number)
+    }
 
     GlassCard(accentBorder = borderColor) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -359,7 +365,7 @@ fun TogetherNumberResultCard(
                             )
                         }
                         Text(
-                            text = TogetherNumberEngine.formatDisplay(item.number),
+                            text = displayNumber,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
@@ -387,13 +393,13 @@ fun TogetherNumberResultCard(
 
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        text = if (isFree) "FREE" else "${TogetherNumberEngine.formatUsd(displayPriceUsd)}",
+                        text = if (isFree) "FREE" else TogetherNumberEngine.formatPkr(resolvedPkr),
                         style = MaterialTheme.typography.titleSmall,
                         color = if (isFree) AquaTeal else EmeraldLive,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = if (isFree) "$0.00 USD" else "USD",
+                        text = if (isFree) "PKR 0 • $0.00" else "${TogetherNumberEngine.formatUsd(displayPriceUsd)} USD",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -402,7 +408,8 @@ fun TogetherNumberResultCard(
 
             if (isAvailable) {
                 Button(
-                    onClick = onActionClick,
+                    onClick = { if (!isLoading) onActionClick() },
+                    enabled = !isLoading,
                     colors = if (selected) {
                         ButtonDefaults.buttonColors(containerColor = EmeraldLive, contentColor = Color.Black)
                     } else if (isFree) {
@@ -416,11 +423,15 @@ fun TogetherNumberResultCard(
                         .height(48.dp)
                         .testTag(testTag)
                 ) {
-                    if (selected) {
-                        Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
+                    if (isLoading) {
+                        Text("Checking availability...")
+                    } else {
+                        if (selected) {
+                            Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                        }
+                        Text(if (selected) "Selected" else actionLabel)
                     }
-                    Text(if (selected) "Selected" else actionLabel)
                 }
             } else {
                 OutlinedButton(

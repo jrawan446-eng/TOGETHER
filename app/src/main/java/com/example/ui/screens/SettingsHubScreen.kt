@@ -77,11 +77,13 @@ import androidx.core.content.ContextCompat
 import com.example.core.KeystoreCryptoManager
 import com.example.data.AuthRepository
 import com.example.data.local.AppSettingsEntity
+import com.example.data.local.FriendRequestEntity
 import com.example.data.local.LocalAccountEntity
 import com.example.data.local.LoginActivityEntity
 import com.example.data.local.RecoveryCodeEntity
 import com.example.data.local.UsageMetricEntity
 import com.example.data.local.UserSessionEntity
+import com.example.model.ContactEntry
 import com.example.model.UserPrivate
 import com.example.p2p.QuotaStatusSummary
 import com.example.ui.components.GlassCard
@@ -118,6 +120,8 @@ fun SettingsHubScreen(
     recoveryCodes: List<RecoveryCodeEntity>,
     activeSessions: List<UserSessionEntity>,
     loginActivity: List<LoginActivityEntity>,
+    contacts: List<ContactEntry> = emptyList(),
+    friendRequests: List<FriendRequestEntity> = emptyList(),
     onBack: () -> Unit,
     onEditProfile: () -> Unit,
     onOpenQrDiscovery: () -> Unit,
@@ -528,37 +532,67 @@ fun SettingsHubScreen(
                 SettingsSection.PRIVACY -> {
                     item {
                         userProfile?.let { cur ->
+                            val standardOptions = listOf("EVERYONE", "FRIENDS_ONLY", "NOBODY")
+                            val contactOptions = listOf("EVERYONE", "CONTACTS", "NOBODY")
                             GlassCard {
-                                Text("Visibility & Read Receipts", style = MaterialTheme.typography.titleMedium)
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Text("Last Seen & Online Status", style = MaterialTheme.typography.labelMedium)
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    listOf("EVERYONE", "CONTACTS", "NOBODY").forEach { mode ->
-                                        FilterChip(
-                                            selected = cur.lastSeenVisibility == mode,
-                                            onClick = { onSaveProfile(cur.copy(lastSeenVisibility = mode)) },
-                                            label = { Text(mode.lowercase().replaceFirstChar(Char::uppercase)) }
-                                        )
-                                    }
-                                }
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Text("Who Can Message Directly", style = MaterialTheme.typography.labelMedium)
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    listOf("EVERYONE", "CONTACTS").forEach { mode ->
-                                        FilterChip(
-                                            selected = cur.whoCanMessage == mode,
-                                            onClick = { onSaveProfile(cur.copy(whoCanMessage = mode)) },
-                                            label = { Text(mode.lowercase().replaceFirstChar(Char::uppercase)) }
-                                        )
-                                    }
-                                }
-                                Spacer(modifier = Modifier.height(8.dp))
+                                Text("Complete Privacy Controls", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = "Enforced on backend security rules and P2P checks.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AquaTeal
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+
+                                PrivacyChipGroup(
+                                    label = "Who Can Send Friend Requests",
+                                    options = standardOptions,
+                                    selected = cur.whoCanFriendRequest,
+                                    onSelect = { onSaveProfile(cur.copy(whoCanFriendRequest = it)) }
+                                )
+                                PrivacyChipGroup(
+                                    label = "Who Can See My Profile",
+                                    options = standardOptions,
+                                    selected = cur.whoCanViewProfile,
+                                    onSelect = { onSaveProfile(cur.copy(whoCanViewProfile = it)) }
+                                )
+                                PrivacyChipGroup(
+                                    label = "Who Can See Online Status",
+                                    options = standardOptions,
+                                    selected = cur.onlineStatusVisibility,
+                                    onSelect = { onSaveProfile(cur.copy(onlineStatusVisibility = it)) }
+                                )
+                                PrivacyChipGroup(
+                                    label = "Who Can See Last Seen",
+                                    options = contactOptions,
+                                    selected = cur.lastSeenVisibility,
+                                    onSelect = { onSaveProfile(cur.copy(lastSeenVisibility = it)) }
+                                )
+                                PrivacyChipGroup(
+                                    label = "Who Can Call Me",
+                                    options = standardOptions,
+                                    selected = cur.whoCanCall,
+                                    onSelect = { onSaveProfile(cur.copy(whoCanCall = it)) }
+                                )
+                                PrivacyChipGroup(
+                                    label = "Who Can Send Messages",
+                                    options = contactOptions,
+                                    selected = cur.whoCanMessage,
+                                    onSelect = { onSaveProfile(cur.copy(whoCanMessage = it)) }
+                                )
+                                PrivacyChipGroup(
+                                    label = "Who Can View Social Posts & Status",
+                                    options = standardOptions,
+                                    selected = cur.whoCanViewPosts,
+                                    onSelect = { onSaveProfile(cur.copy(whoCanViewPosts = it)) }
+                                )
+                                PrivacyChipGroup(
+                                    label = "Who Can Discover My Account",
+                                    options = standardOptions,
+                                    selected = cur.whoCanDiscoverAccount,
+                                    onSelect = { onSaveProfile(cur.copy(whoCanDiscoverAccount = it)) }
+                                )
+
+                                Spacer(modifier = Modifier.height(6.dp))
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -570,7 +604,8 @@ fun SettingsHubScreen(
                                     }
                                     Switch(
                                         checked = cur.readReceiptsEnabled,
-                                        onCheckedChange = { onSaveProfile(cur.copy(readReceiptsEnabled = it)) }
+                                        onCheckedChange = { onSaveProfile(cur.copy(readReceiptsEnabled = it)) },
+                                        modifier = Modifier.testTag("privacy_read_receipts_switch")
                                     )
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
@@ -591,19 +626,32 @@ fun SettingsHubScreen(
                                 Text("No blocked users.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             } else {
                                 blocked.forEach { uid ->
+                                    val contactMatch = contacts.firstOrNull { it.contactUid == uid }
+                                    val reqMatch = friendRequests.firstOrNull { it.senderUid == uid || it.receiverUid == uid }
+                                    val title = contactMatch?.displayName
+                                        ?: reqMatch?.let { if (it.senderUid == uid) it.senderName else it.receiverName }
+                                            ?.takeIf { it.isNotBlank() }
+                                        ?: uid
+                                    val subtitle = contactMatch?.let { c ->
+                                        "@${c.username}" + (if (c.togetherNumber.isNotBlank()) " • #${c.togetherNumber}" else "")
+                                    } ?: reqMatch?.let { r ->
+                                        if (r.senderUid == uid) r.senderQualifiedDisplay else r.receiverQualifiedDisplay
+                                    }.orEmpty()
                                     Row(
                                         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(
-                                            text = uid,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        TextButton(onClick = { onUnblockUser(uid) }) { Text("Unblock") }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            if (subtitle.isNotBlank()) {
+                                                Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            }
+                                        }
+                                        TextButton(
+                                            onClick = { onUnblockUser(uid) },
+                                            modifier = Modifier.testTag("unblock_user_$uid")
+                                        ) { Text("Unblock") }
                                     }
                                 }
                             }
@@ -831,6 +879,33 @@ fun SettingsHubScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PrivacyChipGroup(
+    label: String,
+    options: List<String>,
+    selected: String,
+    onSelect: (String) -> Unit
+) {
+    Column(modifier = Modifier.padding(bottom = 8.dp)) {
+        Text(label, style = MaterialTheme.typography.labelMedium)
+        Spacer(modifier = Modifier.height(4.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            options.forEach { mode ->
+                val pretty = mode.replace("_", " ").lowercase().replaceFirstChar(Char::uppercase)
+                FilterChip(
+                    selected = selected == mode,
+                    onClick = { onSelect(mode) },
+                    label = { Text(pretty) }
+                )
             }
         }
     }

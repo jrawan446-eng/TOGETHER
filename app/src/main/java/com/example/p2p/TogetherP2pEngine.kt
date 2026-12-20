@@ -74,6 +74,14 @@ class TogetherP2pEngine(
     val numberRepository = com.example.data.TogetherNumberRepository(accountDao, numberMarketplaceDao, appContext)
     val workDao = db.workDao()
     val adminAndStreamDao = db.adminAndStreamDao()
+    val friendRequestDao = db.friendRequestDao()
+    val friendsAndPrivacyRepository = com.example.data.FriendsAndPrivacyRepository(
+        appContext,
+        accountDao,
+        contactDao,
+        friendRequestDao
+    )
+    private var watchRoomListener: com.google.firebase.firestore.ListenerRegistration? = null
 
     val networkMonitor = P2pNetworkMonitor(appContext, usageMetricDao)
 
@@ -84,6 +92,10 @@ class TogetherP2pEngine(
     }
 
     private val signalingService = P2pSignalingService(networkMonitor) { env ->
+        handleIncomingEnvelope(env, viaDirectLan = false)
+    }
+
+    private val cloudSignalingService = CloudSignalingService(appContext) { env ->
         handleIncomingEnvelope(env, viaDirectLan = false)
     }
 
@@ -99,6 +111,7 @@ class TogetherP2pEngine(
 
     val nearbyLanPeers: StateFlow<Map<String, PeerIdentityCard>> = lanServer.nearbyPeers
     val relayConnected: StateFlow<Boolean> = signalingService.relayConnected
+    val cloudConnected: StateFlow<Boolean> = cloudSignalingService.cloudConnected
     val lastRelayError: StateFlow<String?> = signalingService.lastRelayError
     val quotaSummary: StateFlow<QuotaStatusSummary> = networkMonitor.quotaSummary
     val webRtcState: StateFlow<WebRtcSessionState> = webRtcManager.state
@@ -145,6 +158,11 @@ class TogetherP2pEngine(
             val updatedCard = buildIdentityCard(account)
             lanServer.updateIdentityCard(updatedCard)
             val myPriv = KeystoreCryptoManager.unsealWithKeystore(account.ecdhPrivateKeyEnc)
+            cloudSignalingService.start(
+                localUid = account.uid,
+                card = updatedCard,
+                myPrivateKeyBase64 = myPriv
+            )
             signalingService.start(
                 myCard = updatedCard,
                 usernameLookupKey = account.usernameLower,
@@ -154,14 +172,15 @@ class TogetherP2pEngine(
             )
 
             statusDao.purgeExpired()
-            ensureSeededMarketplaceAndPricing()
+            ensureSeededMarketplaceAndPricing(account.togetherCountryIso)
+            friendsAndPrivacyRepository.startRealtimeSync(account.uid)
             flushOfflineQueue()
             startPeriodicQueueMonitor()
         }
     }
 
-    suspend fun ensureSeededMarketplaceAndPricing() {
-        numberRepository.ensureSeededCatalog()
+    suspend fun ensureSeededMarketplaceAndPricing(primaryCountryIso: String = "PK") {
+        numberRepository.ensureSeededCatalog(primaryCountryIso)
     }
 
     private fun startPeriodicQueueMonitor() {
@@ -190,7 +209,9 @@ class TogetherP2pEngine(
         lanPort = lanServer.currentPort,
         online = account.onlineStatus,
         togetherNumber = account.togetherNumber,
-        togetherNumberCategory = account.togetherNumberCategory
+        togetherNumberCategory = account.togetherNumberCategory,
+        togetherCountryIso = account.togetherCountryIso,
+        togetherCountryDialCode = account.togetherCountryDialCode
     )
 
     suspend fun getMyIdentityCard(): PeerIdentityCard? {
@@ -204,22 +225,35 @@ class TogetherP2pEngine(
         val myCard = getMyIdentityCard() ?: return emptyList()
         val results = linkedMapOf<String, PeerIdentityCard>()
 
-        // 1. Local accounts, contacts & LAN NSD peers (Together Number & username — no mobile numbers)
+        // 1. Authoritative global cloud directory lookup (works across countries & networks)
+        cloudSignalingService.searchGlobalDirectory(q).forEach { card ->
+            discoveredPeerCards[card.uid] = card
+            results[card.uid] = card
+        }
+
+        // 2. Local accounts, contacts & LAN NSD peers (Together Number & username — no mobile numbers)
+        val parsedQualified = CountryCodes.parseQualifiedInput(q)
         val cleanDigits = q.filter { it.isDigit() }
-        if (cleanDigits.length == 10 && q.none { it.isLetter() }) {
+        if (parsedQualified != null) {
+            accountDao.getByQualifiedTogetherNumber(parsedQualified.registryKey)?.let { acc ->
+                results[acc.uid] = buildIdentityCard(acc)
+            }
+        } else if (cleanDigits.length == 10 && q.none { it.isLetter() }) {
             accountDao.getByTogetherNumber(cleanDigits)?.let { acc ->
                 results[acc.uid] = PeerIdentityCard(
                     uid = acc.uid,
                     username = acc.username,
                     displayName = acc.displayName,
                     phoneHash = "",
-                    phoneMasked = acc.togetherNumber,
+                    phoneMasked = CountryCodes.formatQualified(acc.togetherCountryIso, acc.togetherCountryDialCode, acc.togetherNumber),
                     bio = acc.bio,
                     avatarColorHex = acc.avatarColorHex,
                     ecdhPublicKey = acc.ecdhPublicKey,
                     online = acc.onlineStatus,
                     togetherNumber = acc.togetherNumber,
-                    togetherNumberCategory = acc.togetherNumberCategory
+                    togetherNumberCategory = acc.togetherNumberCategory,
+                    togetherCountryIso = acc.togetherCountryIso,
+                    togetherCountryDialCode = acc.togetherCountryDialCode
                 )
             }
         }
@@ -987,8 +1021,16 @@ class TogetherP2pEngine(
             put("sharedLinks", room.sharedLinks)
             put("tasksJson", room.tasksJson)
             put("strokesJson", room.strokesJson)
+            put("conversationId", room.conversationId)
+            put("mediaUrl", room.mediaUrl)
+            put("sessionActive", room.sessionActive)
             put("updatedAtMs", room.updatedAtMs)
         }.toString()
+
+        // Mirror WATCH rooms to the authoritative named Firestore database for cross-network sync.
+        if (room.roomType == "WATCH") {
+            syncWatchRoomToFirestore(room)
+        }
 
         room.memberUidsCsv.fromCsv().filter { it != activeUid }.forEach { peerUid ->
             dispatchEnvelope(
@@ -1006,9 +1048,91 @@ class TogetherP2pEngine(
         }
     }
 
+    private fun namedFirestore(): com.google.firebase.firestore.FirebaseFirestore? {
+        val dbId = runCatching { appContext.getString(com.example.R.string.firestore_database_id) }.getOrNull().orEmpty()
+        if (dbId.isBlank()) return null
+        return runCatching { com.google.firebase.firestore.FirebaseFirestore.getInstance(dbId) }.getOrNull()
+    }
+
+    private suspend fun syncWatchRoomToFirestore(room: ExperienceRoomEntity) {
+        val fbUid = runCatching { com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid }.getOrNull() ?: return
+        val firestore = namedFirestore() ?: return
+        val members = (listOf(fbUid) + room.memberUidsCsv.fromCsv()).distinct().take(25)
+        runCatching {
+            val docRef = firestore.collection("watch_rooms").document(room.id)
+            val data = hashMapOf<String, Any>(
+                "hostUid" to room.hostUid.ifBlank { fbUid },
+                "memberUids" to members,
+                "title" to room.title.ifBlank { "Watch Together" }.take(80),
+                "privacy" to (if (room.privacy in listOf("FRIENDS", "INVITE_ONLY")) room.privacy else "FRIENDS"),
+                "watchMode" to (if (room.watchMode in listOf("SYNC_VIDEO", "SCREEN_SHARE")) room.watchMode else "SYNC_VIDEO"),
+                "videoTitle" to room.videoTitle.ifBlank { "Shared Media" }.take(120),
+                "youtubeVideoId" to room.youtubeVideoId.take(32),
+                "playbackState" to (if (room.playbackState == "PLAYING") "PLAYING" else "PAUSED"),
+                "positionMs" to room.positionMs.coerceIn(0L, 86400000L),
+                "hostLocked" to room.hostLocked,
+                "inviteCode" to room.inviteCode.ifBlank { "100000" }.take(16),
+                "latestReaction" to room.latestReaction.take(32),
+                "conversationId" to room.conversationId.take(128),
+                "mediaUrl" to room.mediaUrl.take(500),
+                "sessionActive" to room.sessionActive,
+                "updatedAt" to com.google.firebase.firestore.FieldValue.serverTimestamp()
+            )
+            val existingSnap = runCatching { com.google.android.gms.tasks.Tasks.await(docRef.get()) }.getOrNull()
+            if (existingSnap == null || !existingSnap.exists()) {
+                data["createdAt"] = com.google.firebase.firestore.FieldValue.serverTimestamp()
+            }
+            docRef.set(data, com.google.firebase.firestore.SetOptions.merge())
+        }.onFailure {
+            Log.w(TAG, "Watch room Firestore sync skipped: ${it.message}")
+        }
+    }
+
+    fun startWatchRoomListener(roomId: String?) {
+        watchRoomListener?.remove()
+        watchRoomListener = null
+        if (roomId.isNullOrBlank()) return
+        val fbUid = runCatching { com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid }.getOrNull() ?: return
+        val firestore = namedFirestore() ?: return
+        watchRoomListener = firestore.collection("watch_rooms").document(roomId)
+            .addSnapshotListener { snap, err ->
+                if (err != null || snap == null || !snap.exists()) return@addSnapshotListener
+                val members = (snap.get("memberUids") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+                if (fbUid !in members && snap.getString("hostUid") != fbUid) return@addSnapshotListener
+                val now = System.currentTimeMillis()
+                scope.launch {
+                    val existing = experienceRoomDao.getRoom(activeUid, roomId)
+                    experienceRoomDao.upsert(
+                        ExperienceRoomEntity(
+                            id = roomId,
+                            ownerUid = activeUid,
+                            roomType = "WATCH",
+                            title = snap.getString("title") ?: existing?.title ?: "Watch Together",
+                            hostUid = snap.getString("hostUid") ?: existing?.hostUid ?: fbUid,
+                            memberUidsCsv = if (members.isNotEmpty()) members.toCsv() else existing?.memberUidsCsv.orEmpty(),
+                            inviteCode = snap.getString("inviteCode") ?: existing?.inviteCode.orEmpty(),
+                            privacy = snap.getString("privacy") ?: existing?.privacy ?: "FRIENDS",
+                            watchMode = snap.getString("watchMode") ?: existing?.watchMode ?: "SYNC_VIDEO",
+                            videoTitle = snap.getString("videoTitle") ?: existing?.videoTitle.orEmpty(),
+                            youtubeVideoId = snap.getString("youtubeVideoId") ?: existing?.youtubeVideoId.orEmpty(),
+                            playbackState = snap.getString("playbackState") ?: existing?.playbackState ?: "PAUSED",
+                            positionMs = snap.getLong("positionMs") ?: existing?.positionMs ?: 0L,
+                            hostLocked = snap.getBoolean("hostLocked") ?: existing?.hostLocked ?: false,
+                            latestReaction = snap.getString("latestReaction") ?: existing?.latestReaction.orEmpty(),
+                            conversationId = snap.getString("conversationId") ?: existing?.conversationId.orEmpty(),
+                            mediaUrl = snap.getString("mediaUrl") ?: existing?.mediaUrl.orEmpty(),
+                            sessionActive = snap.getBoolean("sessionActive") ?: existing?.sessionActive ?: true,
+                            updatedAtMs = now
+                        )
+                    )
+                }
+            }
+    }
+
     suspend fun broadcastStatus(status: StatusEntity, targetUids: List<String>) {
         statusDao.upsert(status)
         val account = accountDao.getAccount(activeUid) ?: return
+        val senderUid = activeUid
         val payload = JSONObject().apply {
             put("id", status.id)
             put("authorUid", status.authorUid)
@@ -1028,19 +1152,26 @@ class TogetherP2pEngine(
             put("expiresAtMs", status.expiresAtMs)
         }.toString()
 
-        targetUids.filter { it != activeUid }.forEach { peerUid ->
-            dispatchEnvelope(
-                peerUid,
-                P2pEnvelope(
-                    packetId = "st_${status.id}_$peerUid",
-                    type = P2pPacketTypes.STATUS_POST,
-                    senderUid = activeUid,
-                    senderName = account.displayName,
-                    targetUid = peerUid,
-                    payloadJson = payload
-                ),
-                allowQueue = true
-            )
+        val recipients = targetUids.filter { it != senderUid }.distinct()
+        if (recipients.isNotEmpty()) {
+            scope.launch {
+                recipients.forEach { peerUid ->
+                    runCatching {
+                        dispatchEnvelope(
+                            peerUid,
+                            P2pEnvelope(
+                                packetId = "st_${status.id}_$peerUid",
+                                type = P2pPacketTypes.STATUS_POST,
+                                senderUid = senderUid,
+                                senderName = account.displayName,
+                                targetUid = peerUid,
+                                payloadJson = payload
+                            ),
+                            allowQueue = true
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -1260,15 +1391,23 @@ class TogetherP2pEngine(
                 return true
             }
         }
-        // 3. Always attempt ECDH/E2EE zero-storage relay (ntfy.sh / custom WSS) instead of short-circuiting on isOnline
+        // 3. Global cloud signaling/delivery (Firestore cloud_inbox — works across countries & cellular NATs)
         val peerPubKey = peer?.ecdhPublicKey?.ifBlank { null } ?: contact?.ecdhPublicKey.orEmpty()
+        val cloudDelivered = cloudSignalingService.sendEnvelopeToPeer(targetUid, envelope, peerPubKey)
+        if (cloudDelivered) {
+            _lastDeliveryError.value = null
+            networkMonitor.recordMessageSent(viaP2pDirect = false, bytes = envelope.toJsonString().length.toLong())
+            return true
+        }
+        // 4. Secondary ECDH/E2EE relay fallback (ntfy.sh / custom WSS)
         val relayed = signalingService.sendEnvelopeToPeer(targetUid, envelope, peerPubKey)
         if (relayed) {
             _lastDeliveryError.value = null
             networkMonitor.recordMessageSent(viaP2pDirect = false, bytes = envelope.toJsonString().length.toLong())
         } else {
-            _lastDeliveryError.value = signalingService.lastRelayError.value
-                ?: if (allowQueue) "Relay unreachable. Message queued for retry." else "Unable to reach peer."
+            _lastDeliveryError.value = cloudSignalingService.lastCloudError.value
+                ?: signalingService.lastRelayError.value
+                ?: if (allowQueue) "Cloud & relay unreachable. Message queued for retry." else "Unable to reach peer."
         }
         return relayed
     }
@@ -1426,6 +1565,9 @@ class TogetherP2pEngine(
                     sharedLinks = obj.optString("sharedLinks", ""),
                     tasksJson = obj.optString("tasksJson", "[]"),
                     strokesJson = mergedStrokes,
+                    conversationId = obj.optString("conversationId", existing?.conversationId.orEmpty()),
+                    mediaUrl = obj.optString("mediaUrl", existing?.mediaUrl.orEmpty()),
+                    sessionActive = obj.optBoolean("sessionActive", existing?.sessionActive ?: true),
                     updatedAtMs = maxOf(existing?.updatedAtMs ?: 0L, obj.optLong("updatedAtMs", System.currentTimeMillis()))
                 )
                 experienceRoomDao.upsert(room)
@@ -1804,7 +1946,11 @@ class TogetherP2pEngine(
     }
 
     fun stop() {
+        watchRoomListener?.remove()
+        watchRoomListener = null
+        friendsAndPrivacyRepository.stopRealtimeSync()
         lanServer.stop()
+        cloudSignalingService.stop()
         signalingService.stop()
         webRtcManager.closeSession()
         networkMonitor.release()
